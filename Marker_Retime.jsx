@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.2.0";
+    var VERSION = "2.3.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -73,7 +73,7 @@
             try { f.remove(); } catch (e1) {}
             stopTimer();
             if (host instanceof Panel) clearPanel(host);
-            alert("Marker Retime: the downloaded update failed and was removed.\n" + e.toString());
+            say("Marker Retime: the downloaded update failed and was removed.\n" + e.toString());
             return false;
         }
         finally { G.MarkerRetimeHost = null; }
@@ -125,10 +125,20 @@
         return { status: "updated", msg: "Updated to v" + v };
     }
 
+    // Dialogs: the background timer must not fire while one is open.
+    var resumeTimer = null;
+    function modal(fn) {
+        var again = resumeTimer;
+        if (again) stopTimer();
+        try { return fn(); } finally { if (again) again(); }
+    }
+    function say(text) { modal(function () { alert(text); }); }
+    function ask(text, def) { return modal(function () { return prompt(text, def); }); }
+
     function stopTimer() {
-        if (G.MarkerRetimeTask) { try { app.cancelTask(G.MarkerRetimeTask); } catch (e) {} }
-        G.MarkerRetimeTask = 0;
-        G.MarkerRetimeTick = null;
+        if (G.MarkerRetimeTask2) { try { app.cancelTask(G.MarkerRetimeTask2); } catch (e) {} }
+        G.MarkerRetimeTask2 = 0;
+        G.MarkerRetimeTick2 = null;
     }
 
     // ---------------- helpers ----------------
@@ -677,8 +687,8 @@
     // (or on the active comp if no precomp layer is selected).
     function addSourceMarker() {
         var comp = activeComp();
-        if (!comp) { alert("Open a comp first."); return; }
-        var name = prompt("Marker / segment name:", "");
+        if (!comp) { say("Open a comp first."); return; }
+        var name = ask("Marker / segment name:", "");
         if (name === null || name === "") return;
         var layers = selectedPrecomps(comp), src = comp, st = comp.time;
         if (layers.length) {
@@ -688,6 +698,7 @@
                 ? L.property("ADBE Time Remapping").valueAtTime(comp.time, false)
                 : (comp.time - L.startTime) * 100 / L.stretch;
         }
+        report = "Added \"" + name + "\" in " + src.name;
         var old = getSegments(src).list;
         src.markerProperty.setValueAtTime(st, new MarkerValue(name));
         var list = getSegments(src).list, users = layersUsing(src);
@@ -739,13 +750,25 @@
     function run(undoName, fn) {
         app.beginUndoGroup(undoName);
         try { fn(); }
-        catch (e) { alert(TAG + " error:\n" + e.toString() + (e.line ? " (line " + e.line + ")" : "")); }
+        catch (e) { say(TAG + " error:\n" + e.toString() + (e.line ? " (line " + e.line + ")" : "")); }
         finally { app.endUndoGroup(); }
+    }
+
+    // Layers to act on: the selected precomps, else the only layer in this comp
+    // that uses the precomp shown in the list.
+    function targetLayers(srcId) {
+        var comp = activeComp(), layers = selectedPrecomps(comp), out = [];
+        if (layers.length || !comp || srcId === null) return layers;
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var L = comp.layer(i);
+            if ((L instanceof AVLayer) && (L.source instanceof CompItem) && L.source.id === srcId) out.push(L);
+        }
+        return out.length === 1 ? out : [];
     }
 
     function needPrecomps() {
         var layers = selectedPrecomps(activeComp());
-        if (!layers.length) alert("Select one or more precomp layers.");
+        if (!layers.length) say("Select one or more precomp layers.");
         return layers;
     }
 
@@ -800,33 +823,79 @@
             { multiline: true });
         tip.preferredSize.height = 48;
 
-        function fillList() {
-            list.removeAll();
-            var layers = selectedPrecomps(activeComp());
-            if (!layers.length) { list.add("item", "(select a precomp layer, then Refresh)"); return; }
-            var segs = getSegments(layers[0].source).list;
-            if (!segs.length) { list.add("item", "(no markers inside this precomp)"); return; }
-            for (var i = 0; i < segs.length; i++) {
-                var it = list.add("item", segs[i].name);
-                it.segName = segs[i].name;
+        // The list shows the selected precomp's markers. With nothing selected it shows the
+        // active comp's own markers, or simply keeps what it had.
+        var listSrc = null, listSig = null;
+
+        function listSource() {
+            var comp = activeComp(), layers = selectedPrecomps(comp);
+            if (layers.length) return layers[0].source;
+            if (comp && comp.markerProperty.numKeys > 0 && comp.usedIn.length > 0) return comp;
+            if (comp && listSrc === null) { // just opened: use the comp's only retimed precomp
+                var own = retimedLayers(comp);
+                for (var i = 1; i < own.length; i++) if (own[i].source.id !== own[0].source.id) return null;
+                if (own.length) return own[0].source;
             }
+            return null;
         }
+
+        function fillList(force) {
+            var src = listSource();
+            if (!src && listSrc !== null && !force) return;
+            var segs = src ? getSegments(src).list : [];
+            var sig = src ? src.id + "|" + sourceSig(segs) : "none";
+            if (sig === listSig && !force) return;
+            listSig = sig;
+            listSrc = src ? src.id : null;
+            busy = true;
+            try {
+                list.removeAll();
+                if (!src) list.add("item", "(select a precomp layer)");
+                else if (!segs.length) list.add("item", "(no markers inside this precomp)");
+                for (var i = 0; i < segs.length; i++) {
+                    var it = list.add("item", segs[i].name);
+                    it.segName = segs[i].name;
+                }
+            } finally { busy = false; }
+        }
+
+        function status(text) { stat.text = "v" + VERSION + " | " + text; stat.helpTip = stat.text; }
 
         var busy = false;
         list.onChange = function () {
-            if (busy || !list.selection || !list.selection.segName) return;
+            if (busy || !list.selection) return;
             var name = list.selection.segName;
             var ks = ScriptUI.environment.keyboardState;
-            var layers = needPrecomps();
-            if (layers.length) {
-                run("Add Retime Marker", function () {
-                    for (var i = 0; i < layers.length; i++) addLayerMarker(layers[i], name, ks.shiftKey, ks.altKey);
-                });
+            var replace = ks.shiftKey, reverse = ks.altKey;
+            busy = true;
+            try { list.selection = null; } finally { busy = false; }
+            if (!name) { status("Select a precomp layer that has markers inside"); return; }
+            var comp = activeComp(), layers = targetLayers(listSrc);
+            if (!layers.length) {
+                say(comp && comp.id === listSrc
+                    ? "You are inside the precomp. Open the outer comp, then click a segment to add it to the layer."
+                    : "Select the precomp layer in the outer comp first.");
+                return;
             }
-            busy = true; list.selection = null; busy = false;
+            var done = 0;
+            run("Add Retime Marker", function () {
+                for (var i = 0; i < layers.length; i++) {
+                    addMarkerTo(layers[i], name, replace, reverse);
+                    done++;
+                }
+            });
+            if (done) status("Added \"" + name + "\" to " + done + " layer(s)");
         };
+        function addMarkerTo(layer, name, replace, reverse) {
+            unlocked(layer, function () { addLayerMarker(layer, name, replace, reverse); });
+        }
 
-        bAdd.onClick = function () { run("Add Marker", addSourceMarker); fillList(); };
+        bAdd.onClick = function () { 
+            report = "";
+            run("Add Marker", addSourceMarker);
+            if (report) status(report);
+            fillList();
+        };
 
         function updateLayers(layers, reset, useRadio) {
             run("Update Retiming", function () {
@@ -846,7 +915,7 @@
             var reset = ScriptUI.environment.keyboardState.shiftKey;
             var comp = activeComp(), layers = selectedPrecomps(comp), picked = layers.length > 0;
             if (!picked && comp) layers = layersUsing(comp).concat(retimedLayers(comp));
-            if (!layers.length) { alert("Select one or more precomp layers."); return; }
+            if (!layers.length) { say("Select one or more precomp layers."); return; }
             updateLayers(layers, reset, picked);
         };
 
@@ -855,7 +924,7 @@
             for (var i = 1; i <= app.project.numItems; i++) {
                 if (app.project.item(i) instanceof CompItem) layers = layers.concat(retimedLayers(app.project.item(i)));
             }
-            if (!layers.length) { alert("No retimed layers in this project."); return; }
+            if (!layers.length) { say("No retimed layers in this project."); return; }
             updateLayers(layers, reset, false);
         };
 
@@ -893,18 +962,19 @@
             if (r.status !== "error") saveSetting("lastCheck", (new Date()).getTime());
             stat.text = r.msg;
             stat.helpTip = r.msg;
-            if (manual && r.status !== "updated") alert(r.msg);
+            if (manual && r.status !== "updated") say(r.msg);
             if (r.status !== "updated") return;
             stopTimer();
+            resumeTimer = null;
             // Restart from the new copy without restarting After Effects.
             if (w instanceof Panel) clearPanel(w); else w.close();
             if (!runCached(thisObj)) buildUI(thisObj);
         }
         bUpd.onClick = function () {
             if (!updateUrl()) {
-                var u = prompt("Address of Marker_Retime.jsx on your domain (https):", "https://");
+                var u = ask("Address of Marker_Retime.jsx on your domain (https):", "https://");
                 if (!u) return;
-                if (!urlOk(u)) { alert("Please enter a full https address, without ? or spaces."); return; }
+                if (!urlOk(u)) { say("Please enter a full https address, without ? or spaces."); return; }
                 saveSetting("updateUrl", u);
             }
             doUpdate(true);
@@ -912,8 +982,10 @@
 
         // ---- background timer ----
         stopTimer();
+        if (G.MarkerRetimeTask) { try { app.cancelTask(G.MarkerRetimeTask); } catch (old1) {} }
+        G.MarkerRetimeTask = 0;
         var ticks = 0, inTick = false, lastTick = 0;
-        G.MarkerRetimeTick = function () {
+        G.MarkerRetimeTick2 = function () {
             if (inTick) return;
             inTick = true;
             try {
@@ -924,25 +996,26 @@
                     if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
                 }
                 report = "";
-                if (cbAuto.value && autoSync()) fillList();
-                if (report) { stat.text = "v" + VERSION + " | " + report; stat.helpTip = stat.text; }
+                if (cbAuto.value) autoSync();
+                fillList(); // follows the selection
+                if (report) status(report);
             } catch (e) {
                 try { stat.text = "Auto-sync: " + e.toString(); } catch (e2) {}
             } finally { inTick = false; }
         };
-        var myTick = G.MarkerRetimeTick;
+        var myTick = G.MarkerRetimeTick2;
         function startTimer() {
             stopTimer();
-            G.MarkerRetimeTick = myTick;
+            G.MarkerRetimeTick2 = myTick;
             lastTick = (new Date()).getTime();
-            G.MarkerRetimeTask = app.scheduleTask("if ($.global.MarkerRetimeTick) $.global.MarkerRetimeTick();", 1000, true);
+            G.MarkerRetimeTask2 = app.scheduleTask("if ($.global.MarkerRetimeTick2) $.global.MarkerRetimeTick2();", 1000, true);
         }
         // If the timer ever dies (panel hidden, project closed), using the panel revives it.
         function wake() { if ((new Date()).getTime() - lastTick > 5000) { inTick = false; startTimer(); } }
         startTimer();
+        resumeTimer = startTimer;
         w.onActivate = wake;
-        bRefresh.onClick = function () { wake(); fillList(); };
-        try { w.addEventListener("mouseover", wake); } catch (noEvents) {}
+        bRefresh.onClick = function () { wake(); fillList(true); };
         if (w instanceof Window) w.onClose = function () { stopTimer(); };
 
         w.onResizing = w.onResize = function () { this.layout.resize(); };
