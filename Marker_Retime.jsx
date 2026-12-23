@@ -1,0 +1,801 @@
+// Marker_Retime.jsx  -  dockable ScriptUI panel for After Effects
+// ------------------------------------------------------------------
+//   * Markers INSIDE a precomp define named segments (clips).
+//     Segment = marker time -> marker time + duration (if the marker has a duration)
+//               otherwise -> next marker, or end of the precomp.
+//   * Layer markers on the precomp LAYER (comment = segment name) tell the layer
+//     which segment to play from that moment. Comment ending with " [R]" = play reversed.
+//   * Layer marker DURATION = how long the segment takes. Duration 0 = normal speed.
+//
+// Modes:  LIVE = expression on Time Remap.   BAKE = real keyframes (fastest).
+// Auto-sync: while the panel is open, marker edits in a precomp are pushed to
+//            every retimed layer that uses it, in any comp.
+//
+// Install once: copy to .../Adobe After Effects <ver>/Support Files/Scripts/ScriptUI Panels/
+// Updates are stored in the user data folder, so they need no admin rights.
+//
+// RELEASING: raise VERSION below, keep the last line of this file, upload this
+//            one file to UPDATE_URL. ASCII characters only.
+// ------------------------------------------------------------------
+
+(function MarkerRetime(thisObj) {
+
+    var VERSION = "2.0.0";
+    var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
+
+    var TAG = "MarkerRetime";
+    var REV = " [R]";
+    var SECTION = "MarkerRetime";
+    var END_MARK = "// END_OF_MARKER_RETIME";
+    var G = $.global;
+
+    // ---------------- updater ----------------
+
+    function cacheFile() { return new File(Folder.userData.fsName + "/MarkerRetime/Marker_Retime.jsx"); }
+
+    function readText(f) {
+        f.encoding = "UTF-8";
+        if (!f.open("r")) return "";
+        var s = f.read();
+        f.close();
+        return s;
+    }
+
+    // "" unless the text is a complete copy of this script
+    function versionOf(text) {
+        if (text.indexOf("(function MarkerRetime(") < 0) return "";
+        if (text.replace(/\s+$/, "").slice(-END_MARK.length) !== END_MARK) return "";
+        var m = /var VERSION = "(\d+\.\d+\.\d+)"/.exec(text);
+        return m ? m[1] : "";
+    }
+
+    function isNewer(a, b) {
+        if (!a) return false;
+        var x = a.split("."), y = b.split(".");
+        for (var i = 0; i < 3; i++) {
+            var d = parseInt(x[i], 10) - parseInt(y[i], 10);
+            if (d !== 0) return d > 0;
+        }
+        return false;
+    }
+
+    function clearPanel(p) {
+        while (p.children.length > 0) p.remove(p.children[0]);
+    }
+
+    // Run the downloaded copy if it is newer than this file.
+    function runCached(host) {
+        var f = cacheFile();
+        if (!f.exists || !isNewer(versionOf(readText(f)), VERSION)) return false;
+        G.MarkerRetimeHost = { host: host };
+        try { $.evalFile(f); return true; }
+        catch (e) {
+            try { f.remove(); } catch (e1) {}
+            stopTimer();
+            if (host instanceof Panel) clearPanel(host);
+            alert("Marker Retime: the downloaded update failed and was removed.\n" + e.toString());
+            return false;
+        }
+        finally { G.MarkerRetimeHost = null; }
+    }
+
+    function updateUrl() { return UPDATE_URL ? UPDATE_URL : getSetting("updateUrl", ""); }
+
+    // The URL goes into a command line, so only plain https addresses are accepted.
+    function urlOk(u) { return /^https:\/\/[A-Za-z0-9.\-]+(:\d+)?\/[A-Za-z0-9._~\/\-]+$/.test(u); }
+
+    function quietRemove(f) { try { if (f.exists) f.remove(); } catch (e) {} }
+
+    // Returns { status: "updated" | "current" | "error", msg }
+    function checkUpdate() {
+        var url = updateUrl();
+        if (!urlOk(url)) return { status: "error", msg: "Update address must be https and a plain path." };
+        var target = cacheFile();
+        var tmp = new File(target.fsName + ".tmp");
+        if (!target.parent.exists && !target.parent.create()) {
+            return { status: "error", msg: "Turn on: Preferences > Scripting & Expressions > Allow Scripts to Write Files and Access Network." };
+        }
+        quietRemove(tmp);
+        var isWin = $.os.indexOf("Windows") >= 0;
+        var cmd = (isWin ? "curl.exe" : "/usr/bin/curl") +
+            " -fsSL --proto =https --proto-redir =https --connect-timeout 4 --max-time 10 " +
+            "\"" + url + "?t=" + (new Date()).getTime() + "\"";
+        var text = "";
+        try {
+            system.callSystem(cmd + " -o \"" + tmp.fsName + "\"");
+            if (tmp.exists) text = readText(tmp);
+            else if (/[^\x20-\x7E]/.test(tmp.fsName)) text = system.callSystem(cmd); // path curl may not open
+        } catch (e) {
+            return { status: "error", msg: e.toString() };
+        }
+        quietRemove(tmp);
+        text = text.replace(/\r\n?/g, "\n");
+        var v = versionOf(text);
+        if (!v) return { status: "error", msg: "No valid Marker_Retime.jsx at the update address." };
+        if (!isNewer(v, VERSION)) return { status: "current", msg: "v" + VERSION + " is the latest." };
+        target.encoding = "UTF-8";
+        target.lineFeed = "Unix";
+        if (!target.open("w")) return { status: "error", msg: "Cannot write " + target.fsName };
+        target.write(text);
+        target.close();
+        if (versionOf(readText(target)) !== v) {
+            quietRemove(target);
+            return { status: "error", msg: "The update was not saved completely." };
+        }
+        return { status: "updated", msg: "Updated to v" + v };
+    }
+
+    function stopTimer() {
+        if (G.MarkerRetimeTask) { try { app.cancelTask(G.MarkerRetimeTask); } catch (e) {} }
+        G.MarkerRetimeTask = 0;
+        G.MarkerRetimeTick = null;
+    }
+
+    // ---------------- helpers ----------------
+
+    function getSetting(key, def) {
+        try {
+            if (app.settings.haveSetting(SECTION, key)) return app.settings.getSetting(SECTION, key);
+        } catch (e) {}
+        return def;
+    }
+    function saveSetting(key, val) {
+        try { app.settings.saveSetting(SECTION, key, String(val)); } catch (e) {}
+    }
+
+    function activeComp() {
+        var c = app.project.activeItem;
+        return (c instanceof CompItem) ? c : null;
+    }
+
+    function selectedPrecomps(comp) {
+        var out = [];
+        if (!comp) return out;
+        var sel = comp.selectedLayers;
+        for (var i = 0; i < sel.length; i++) {
+            if (sel[i] instanceof AVLayer && sel[i].source instanceof CompItem) out.push(sel[i]);
+        }
+        return out;
+    }
+
+    function endsWith(str, suffix) {
+        return str.length >= suffix.length && str.substr(str.length - suffix.length) === suffix;
+    }
+
+    function parseComment(c) {
+        if (endsWith(c, REV)) return { name: c.substr(0, c.length - REV.length), rev: true };
+        return { name: c, rev: false };
+    }
+
+    // Read all source markers ONCE and build a name -> segment map.
+    function getSegments(src) {
+        var mk = src.markerProperty;
+        var n = mk.numKeys, list = [], map = {};
+        for (var i = 1; i <= n; i++) {
+            var mv = mk.keyValue(i);
+            var t = mk.keyTime(i);
+            var end = src.duration;
+            if (mv.duration > 0) end = t + mv.duration;
+            else if (i < n) end = mk.keyTime(i + 1);
+            var name = mv.comment ? mv.comment : ("M" + i);
+            var seg = { name: name, start: t, end: end, auto: !mv.comment };
+            list.push(seg);
+            if (!map.hasOwnProperty(name)) map[name] = seg;
+        }
+        return { list: list, map: map };
+    }
+
+    function segAt(list, t) {
+        for (var i = 0; i < list.length; i++) if (Math.abs(list[i].start - t) < 1e-3) return list[i];
+        return null;
+    }
+
+    // Mode tag stored in the layer's comment field
+    function setModeTag(layer, mode) {
+        var c = layer.comment.replace(new RegExp(TAG + ":(live|bake)", "g"), "");
+        c = c.replace(/^\s+|\s+$/g, "");
+        if (mode) c = (c ? c + " " : "") + TAG + ":" + mode;
+        layer.comment = c;
+    }
+    function isBaked(layer) {
+        return layer.comment.indexOf(TAG + ":bake") >= 0;
+    }
+    function isLive(layer) { return layer.comment.indexOf(TAG + ":live") >= 0; }
+    function isRetimed(layer) {
+        return (layer instanceof AVLayer) && (layer.source instanceof CompItem) && (isBaked(layer) || isLive(layer));
+    }
+
+    function retimedLayers(comp, sourceId) {
+        var out = [];
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var L = comp.layer(i);
+            if (L.comment.indexOf(TAG + ":") < 0 || !isRetimed(L)) continue;
+            if (sourceId === undefined || L.source.id === sourceId) out.push(L);
+        }
+        return out;
+    }
+
+    function layersUsing(src) {
+        var out = [], comps = src.usedIn;
+        for (var i = 0; i < comps.length; i++) out = out.concat(retimedLayers(comps[i], src.id));
+        return out;
+    }
+
+    function unlocked(layer, fn) {
+        var was = layer.locked;
+        if (was) layer.locked = false;
+        try { fn(); } finally { if (was) layer.locked = true; }
+    }
+
+    // ---------------- live expression ----------------
+
+    var EXPR = [
+        "// " + TAG + " (live)",
+        "var R = \"" + REV + "\", m = marker, res = value;",
+        "if (m.numKeys > 0) {",
+        "  var i = m.nearestKey(time).index;",
+        "  if (m.key(i).time > time) i--;",
+        "  if (i > 0) {",
+        "    var k = m.key(i), c = k.comment, rev = false;",
+        "    if (c.length > R.length && c.slice(-R.length) == R) { rev = true; c = c.slice(0, -R.length); }",
+        "    var sm = source.marker, sn = sm.numKeys, s = -1, e = 0;",
+        "    for (var j = 1; j <= sn; j++) {",
+        "      var sk = sm.key(j), nm = sk.comment || (\"M\" + j);",
+        "      if (nm == c) { s = sk.time; e = sk.duration > 0 ? s + sk.duration : (j < sn ? sm.key(j + 1).time : source.duration); break; }",
+        "    }",
+        "    if (s >= 0) {",
+        "      var len = Math.max(e - s - source.frameDuration, 0);",
+        "      var el = Math.max(time - k.time, 0), D = k.duration;",
+        "      if (D > 0) {",
+        "        var span = Math.max(D - thisComp.frameDuration, 0);",
+        "        el = span > 0 ? Math.min(el, span) * len / span : 0;",
+        "      } else { el = Math.min(el, len); }",
+        "      res = rev ? (s + len) - el : s + el;",
+        "    }",
+        "  }",
+        "}",
+        "res;"
+    ].join("\n");
+
+    function applyLive(layer, force) {
+        if (!layer.timeRemapEnabled) layer.timeRemapEnabled = true;
+        var tr = layer.property("ADBE Time Remapping");
+        if (tr.expression !== EXPR) tr.expression = EXPR;
+        else if (force) tr.expressionEnabled = false; // forces After Effects to evaluate again
+        if (!tr.expressionEnabled) tr.expressionEnabled = true;
+        if (!isLive(layer)) setModeTag(layer, "live");
+    }
+
+    // ---------------- bake to keyframes ----------------
+
+    function computeKeys(layer) {
+        var src = layer.source, comp = layer.containingComp;
+        var fd = src.frameDuration, cfd = comp.frameDuration;
+        var segs = getSegments(src).map;
+        var lm = layer.property("ADBE Marker");
+        var n = lm.numKeys;
+        var times = [], vals = [], linearOut = [];
+        var endLimit = Math.max(layer.outPoint, comp.duration);
+        var lastT = -1e9;
+
+        for (var i = 1; i <= n; i++) {
+            var t = lm.keyTime(i);
+            if (t <= lastT + 1e-6) continue; // ignore stacked markers
+            var mv = lm.keyValue(i);
+            var p = parseComment(mv.comment);
+            if (!segs.hasOwnProperty(p.name)) continue;
+            var s = segs[p.name];
+
+            // len  = source time to play; span = time it takes on the layer
+            var len = Math.max(s.end - s.start - fd, 0);
+            var span = len, speed = 1;
+            if (mv.duration > 0) {
+                span = Math.max(mv.duration - cfd, 0);
+                speed = span > 0 ? len / span : 0;
+            }
+            var next = (i < n) ? lm.keyTime(i + 1) : endLimit;
+            var play = Math.min(span, Math.max(next - cfd - t, 0)); // cut if next marker comes first
+            var a = p.rev ? s.start + len : s.start;
+            var b = p.rev ? a - play * speed : a + play * speed;
+
+            times.push(t); vals.push(a);
+            if (play >= cfd * 0.5) {
+                linearOut.push(true);
+                times.push(t + play); vals.push(b);
+            }
+            linearOut.push(false);
+            lastT = t + play;
+        }
+        if (!times.length) { times.push(layer.startTime); vals.push(0); linearOut.push(false); }
+        return { times: times, vals: vals, linearOut: linearOut };
+    }
+
+    function keysMatch(layer, k) {
+        if (!layer.timeRemapEnabled) return false;
+        var tr = layer.property("ADBE Time Remapping");
+        if (tr.expression !== "" || tr.numKeys !== k.times.length) return false;
+        for (var i = 0; i < k.times.length; i++) {
+            if (Math.abs(tr.keyTime(i + 1) - k.times[i]) > 1e-3) return false;
+            if (Math.abs(tr.keyValue(i + 1) - k.vals[i]) > 1e-3) return false;
+        }
+        return true;
+    }
+
+    function bake(layer, k) {
+        if (!k) k = computeKeys(layer);
+        if (!layer.timeRemapEnabled) layer.timeRemapEnabled = true;
+        var tr = layer.property("ADBE Time Remapping");
+        if (tr.expression !== "") tr.expression = "";
+
+        // Write the new keys first and only then delete old ones: Time Remap
+        // must never be left without keyframes.
+        tr.setValuesAtTimes(k.times, k.vals);
+        var keep = {}, i;
+        for (i = 0; i < k.times.length; i++) keep[tr.nearestKeyIndex(k.times[i])] = true;
+        for (i = tr.numKeys; i >= 1; i--) if (!keep[i]) tr.removeKey(i);
+
+        var L = KeyframeInterpolationType.LINEAR, H = KeyframeInterpolationType.HOLD;
+        for (i = 1; i <= tr.numKeys; i++) {
+            tr.setInterpolationTypeAtKey(i, L, k.linearOut[i - 1] ? L : H);
+        }
+        if (!isBaked(layer)) setModeTag(layer, "bake");
+    }
+
+    function removeRetiming(layer) {
+        if (layer.timeRemapEnabled) {
+            layer.property("ADBE Time Remapping").expression = "";
+            layer.timeRemapEnabled = false;
+        }
+        setModeTag(layer, null);
+    }
+
+    // ---------------- sync: precomp markers -> layer markers ----------------
+    // Each layer marker remembers its segment in its marker parameters:
+    //   mr_s = segment start, mr_n = segment length (both in precomp seconds)
+    //   mr_f = "1" when made by Extract All: it follows the precomp's timing.
+
+    function remember(mv, seg, follow) {
+        var p = mv.getParameters();
+        p.mr_s = String(seg.start);
+        p.mr_n = String(seg.end - seg.start);
+        if (follow) p.mr_f = "1";
+        mv.setParameters(p);
+    }
+
+    // Work out what must change, without touching the project.
+    // opt.added = new precomp segments, opt.reset = put every marker back to 100% speed
+    function planMarkers(layer, opt) {
+        var S = getSegments(layer.source);
+        var lm = layer.property("ADBE Marker");
+        var k = layer.stretch / 100;
+        var tol = layer.containingComp.frameDuration / 2;
+        var plan = { edit: [], remove: [], add: [] }, used = {}, follows = false;
+
+        for (var i = 1; i <= lm.numKeys; i++) {
+            var mv = lm.keyValue(i), t = lm.keyTime(i);
+            var p = parseComment(mv.comment), q = mv.getParameters();
+            var known = q.mr_s !== undefined;
+            var oldS = parseFloat(q.mr_s), oldN = parseFloat(q.mr_n);
+            var seg = S.map.hasOwnProperty(p.name) ? S.map[p.name] : null;
+            var there = known ? segAt(S.list, oldS) : null;
+            // Renamed in the precomp, or an unnamed "M3" whose number shifted
+            if (there && (!seg || (seg.auto && there.auto))) seg = there;
+
+            var inPlace = known && (q.mr_f === "1") && (Math.abs(t - (layer.startTime + oldS * k)) < tol);
+            if (q.mr_f === "1") follows = true;
+            if (!seg) {
+                if (inPlace) plan.remove.push(i); // extracted marker whose source was deleted
+                continue;
+            }
+            used[seg.name] = true;
+
+            var natural = seg.end - seg.start;
+            var changed = !known || Math.abs(oldS - seg.start) > 1e-4 || Math.abs(oldN - natural) > 1e-4;
+            var comment = p.rev ? seg.name + REV : seg.name;
+            if (comment !== mv.comment) { mv.comment = comment; changed = true; }
+            var wasNatural = known && mv.duration > 0 && Math.abs(mv.duration - oldN * k) < tol;
+            if ((opt.reset || wasNatural) && Math.abs(mv.duration - natural * k) > 1e-4) {
+                mv.duration = natural * k;
+                changed = true;
+            }
+            if (!changed) continue;
+            remember(mv, seg, false);
+            var newT = inPlace ? layer.startTime + seg.start * k : t;
+            if (Math.abs(newT - t) > 1e-4) {
+                plan.remove.push(i);
+                plan.add.push({ t: newT, mv: mv });
+            } else {
+                plan.edit.push({ i: i, mv: mv });
+            }
+        }
+
+        var added = opt.added ? opt.added : [];
+        for (var a = 0; a < added.length; a++) {
+            if (!follows || used[added[a].name]) continue;
+            plan.add.push(extracted(layer, added[a]));
+        }
+        plan.empty = !plan.edit.length && !plan.remove.length && !plan.add.length;
+        return plan;
+    }
+
+    function extracted(layer, seg) {
+        var k = layer.stretch / 100;
+        var mv = new MarkerValue(seg.name);
+        mv.duration = (seg.end - seg.start) * k;
+        remember(mv, seg, true);
+        return { t: layer.startTime + seg.start * k, mv: mv };
+    }
+
+    function applyMarkers(layer, plan) {
+        var lm = layer.property("ADBE Marker"), i;
+        for (i = 0; i < plan.edit.length; i++) lm.setValueAtKey(plan.edit[i].i, plan.edit[i].mv);
+        for (i = plan.remove.length - 1; i >= 0; i--) lm.removeKey(plan.remove[i]);
+        for (i = 0; i < plan.add.length; i++) lm.setValueAtTime(plan.add[i].t, plan.add[i].mv);
+    }
+
+    // touch() is called before the first write only, so nothing-to-do leaves no undo step.
+    function syncLayer(layer, opt, touch) {
+        unlockedIfNeeded(layer, planMarkers(layer, opt), touch);
+        if (isBaked(layer)) {
+            var k = computeKeys(layer);
+            if (opt.force || !keysMatch(layer, k)) { touch(); unlocked(layer, function () { bake(layer, k); }); }
+        } else if (isLive(layer)) {
+            var tr = layer.timeRemapEnabled ? layer.property("ADBE Time Remapping") : null;
+            if (opt.force || !tr || !tr.expressionEnabled) {
+                touch(); unlocked(layer, function () { applyLive(layer, true); });
+            }
+        }
+    }
+    function unlockedIfNeeded(layer, plan, touch) {
+        if (plan.empty) return;
+        touch();
+        unlocked(layer, function () { applyMarkers(layer, plan); });
+    }
+    function noTouch() {}
+
+    // ---------------- auto-sync ----------------
+
+    var seenSource = {}, seenLayer = {}, beforeSync = {}, prevComp = null, prevId = null;
+
+    function num(x) { return String(Math.round(x * 10000)); }
+
+    function sourceSig(list) {
+        var s = [];
+        for (var i = 0; i < list.length; i++) s.push(list[i].name, num(list[i].start), num(list[i].end));
+        return s.join("|");
+    }
+    function layerSig(layer) {
+        var lm = layer.property("ADBE Marker");
+        var s = [sourceSig(getSegments(layer.source).list), num(layer.startTime), layer.stretch, num(layer.outPoint)];
+        for (var i = 1; i <= lm.numKeys; i++) {
+            var mv = lm.keyValue(i);
+            s.push(num(lm.keyTime(i)), mv.comment, num(mv.duration));
+        }
+        return s.join("|");
+    }
+    function layerKey(layer) {
+        return layer.id !== undefined ? "L" + layer.id : layer.containingComp.id + ":" + layer.index;
+    }
+
+    function newSegments(old, list) {
+        var names = {}, out = [], i;
+        for (i = 0; i < old.length; i++) names[old[i].name] = true;
+        for (i = 0; i < list.length; i++) {
+            if (segAt(old, list[i].start)) continue;
+            if (list[i].auto ? list.length > old.length : !names[list[i].name]) out.push(list[i]);
+        }
+        return out;
+    }
+
+    function autoSyncLayer(layer, added, touch) {
+        var key = layerKey(layer), sig = layerSig(layer);
+        if (beforeSync[key] === sig) { seenLayer[key] = sig; return; } // the user pressed Undo on our sync
+        beforeSync[key] = sig;
+        syncLayer(layer, { added: added }, touch);
+        seenLayer[key] = layerSig(layer);
+        if (seenLayer[key] === sig) beforeSync[key] = null;
+    }
+
+    function checkComp(comp, touch) {
+        var i, list = getSegments(comp).list, old = seenSource[comp.id];
+        seenSource[comp.id] = list;
+        if (old && sourceSig(old) !== sourceSig(list)) {
+            var added = newSegments(old, list), users = layersUsing(comp);
+            for (i = 0; i < users.length; i++) autoSyncLayer(users[i], added, touch);
+        }
+        var own = retimedLayers(comp);
+        for (i = 0; i < own.length; i++) {
+            var key = layerKey(own[i]);
+            if (!seenLayer.hasOwnProperty(key)) seenLayer[key] = layerSig(own[i]); // first look: baseline only
+            else if (seenLayer[key] !== layerSig(own[i])) autoSyncLayer(own[i], null, touch);
+        }
+        return !!old && sourceSig(old) !== sourceSig(list);
+    }
+
+    // Returns true when the active comp's own markers changed.
+    function autoSync() {
+        if (!app.project || app.project.renderQueue.rendering) return false;
+        var c = activeComp(), open = false, changed = false;
+        function touch() { if (!open) { app.beginUndoGroup("Marker Retime: auto-sync"); open = true; } }
+        try {
+            if (prevComp && prevId !== (c ? c.id : null)) { try { checkComp(prevComp, touch); } catch (e) {} } // may be deleted
+            prevComp = c;
+            prevId = c ? c.id : null;
+            if (c) changed = checkComp(c, touch);
+        } finally { if (open) app.endUndoGroup(); }
+        return changed;
+    }
+
+    // ---------------- marker actions ----------------
+
+    // Add a named marker inside the precomp at the frame currently shown
+    // (or on the active comp if no precomp layer is selected).
+    function addSourceMarker() {
+        var comp = activeComp();
+        if (!comp) { alert("Open a comp first."); return; }
+        var name = prompt("Marker / segment name:", "");
+        if (name === null || name === "") return;
+        var layers = selectedPrecomps(comp), src = comp, st = comp.time;
+        if (layers.length) {
+            var L = layers[0];
+            src = L.source;
+            st = L.timeRemapEnabled
+                ? L.property("ADBE Time Remapping").valueAtTime(comp.time, false)
+                : (comp.time - L.startTime) * 100 / L.stretch;
+        }
+        var old = getSegments(src).list;
+        src.markerProperty.setValueAtTime(st, new MarkerValue(name));
+        var list = getSegments(src).list, users = layersUsing(src);
+        for (var i = 0; i < users.length; i++) syncLayer(users[i], { added: newSegments(old, list) }, noTouch);
+        seenSource[src.id] = list;
+    }
+
+    // New marker gets the segment's natural length as its duration:
+    // drag the marker's end in the timeline to make that segment faster / slower.
+    function addLayerMarker(layer, name, replace, reverse) {
+        var comp = layer.containingComp;
+        var t = comp.time;
+        var lm = layer.property("ADBE Marker");
+        var map = getSegments(layer.source).map;
+        var seg = map.hasOwnProperty(name) ? map[name] : null;
+        if (replace && lm.numKeys > 0) {
+            var i = lm.nearestKeyIndex(t);
+            if (lm.keyTime(i) > t + 1e-6) i--;
+            if (i > 0) lm.removeKey(i);
+        } else {
+            for (var j = lm.numKeys; j >= 1; j--) {
+                if (Math.abs(lm.keyTime(j) - t) < comp.frameDuration / 2) lm.removeKey(j);
+            }
+        }
+        var mv = new MarkerValue(reverse ? name + REV : name);
+        if (seg) {
+            mv.duration = (seg.end - seg.start) * layer.stretch / 100;
+            remember(mv, seg, false);
+        }
+        lm.setValueAtTime(t, mv);
+        if (isBaked(layer)) bake(layer);
+    }
+
+    // Copy every source segment to the layer at its original timing.
+    function extractAll(layer, replace) {
+        var segs = getSegments(layer.source).list;
+        var lm = layer.property("ADBE Marker");
+        if (replace) while (lm.numKeys > 0) lm.removeKey(lm.numKeys);
+        for (var i = 0; i < segs.length; i++) {
+            var m = extracted(layer, segs[i]);
+            lm.setValueAtTime(m.t, m.mv);
+        }
+        if (isBaked(layer)) bake(layer);
+    }
+
+    // ---------------- run wrapper ----------------
+
+    function run(undoName, fn) {
+        app.beginUndoGroup(undoName);
+        try { fn(); }
+        catch (e) { alert(TAG + " error:\n" + e.toString() + (e.line ? " (line " + e.line + ")" : "")); }
+        finally { app.endUndoGroup(); }
+    }
+
+    function needPrecomps() {
+        var layers = selectedPrecomps(activeComp());
+        if (!layers.length) alert("Select one or more precomp layers.");
+        return layers;
+    }
+
+    // ---------------- UI ----------------
+
+    function buildUI(thisObj) {
+        var w = (thisObj instanceof Panel) ? thisObj
+            : new Window("palette", "Marker Retime v" + VERSION, undefined, { resizeable: true });
+        w.orientation = "column";
+        w.alignChildren = ["fill", "top"];
+        w.spacing = 6;
+        w.margins = 8;
+
+        var modeP = w.add("panel", undefined, "Mode");
+        modeP.orientation = "column";
+        modeP.alignChildren = ["left", "top"];
+        var rbLive = modeP.add("radiobutton", undefined, "Live expression");
+        var rbBake = modeP.add("radiobutton", undefined, "Bake keyframes (fastest)");
+        if (getSetting("mode", "bake") === "live") rbLive.value = true; else rbBake.value = true;
+        rbLive.onClick = function () { saveSetting("mode", "live"); };
+        rbBake.onClick = function () { saveSetting("mode", "bake"); };
+
+        var bAdd = w.add("button", undefined, "Add Marker");
+        bAdd.helpTip = "Adds a named marker inside the selected precomp at the frame currently shown.\nNo precomp selected: adds a comp marker.";
+
+        var bEnable = w.add("button", undefined, "Enable / Update Retiming");
+        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
+        var bAll = w.add("button", undefined, "Update All in Project");
+        bAll.helpTip = "Re-syncs every retimed layer in every comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
+        var cbAuto = w.add("checkbox", undefined, "Auto-sync when markers change");
+        cbAuto.value = getSetting("autoSync", "1") === "1";
+        cbAuto.onClick = function () { saveSetting("autoSync", cbAuto.value ? "1" : "0"); };
+
+        var bRemove = w.add("button", undefined, "Remove Retiming");
+
+        var lbl = w.add("statictext", undefined, "EXTRACT");
+        lbl.alignment = ["center", "top"];
+
+        var g = w.add("group");
+        g.alignChildren = ["fill", "center"];
+        var bExtract = g.add("button", undefined, "Extract All Markers");
+        bExtract.helpTip = "Copies every precomp marker onto the layer at its original timing.\n[+SHIFT] Replace existing layer markers.";
+        var bRefresh = g.add("button", undefined, "Refresh");
+        bRefresh.preferredSize.width = 60;
+
+        var list = w.add("listbox", undefined, [], { multiselect: false });
+        list.preferredSize.height = 180;
+        list.helpTip = "Click a segment to add it at the current time.\n[+SHIFT] Replace existing  [+ALT] Reverse";
+
+        var tip = w.add("statictext", undefined,
+            "Click: add at current time\n[+SHIFT] Replace existing\n[+ALT] Set marker to reverse",
+            { multiline: true });
+        tip.preferredSize.height = 48;
+
+        function fillList() {
+            list.removeAll();
+            var layers = selectedPrecomps(activeComp());
+            if (!layers.length) { list.add("item", "(select a precomp layer, then Refresh)"); return; }
+            var segs = getSegments(layers[0].source).list;
+            if (!segs.length) { list.add("item", "(no markers inside this precomp)"); return; }
+            for (var i = 0; i < segs.length; i++) {
+                var it = list.add("item", segs[i].name);
+                it.segName = segs[i].name;
+            }
+        }
+
+        var busy = false;
+        list.onChange = function () {
+            if (busy || !list.selection || !list.selection.segName) return;
+            var name = list.selection.segName;
+            var ks = ScriptUI.environment.keyboardState;
+            var layers = needPrecomps();
+            if (layers.length) {
+                run("Add Retime Marker", function () {
+                    for (var i = 0; i < layers.length; i++) addLayerMarker(layers[i], name, ks.shiftKey, ks.altKey);
+                });
+            }
+            busy = true; list.selection = null; busy = false;
+        };
+
+        bAdd.onClick = function () { run("Add Marker", addSourceMarker); fillList(); };
+
+        function updateLayers(layers, reset, useRadio) {
+            run("Update Retiming", function () {
+                for (var i = 0; i < layers.length; i++) {
+                    if (useRadio) {
+                        if (rbBake.value !== isBaked(layers[i]) || !isRetimed(layers[i])) {
+                            setMode(layers[i], rbBake.value ? "bake" : "live");
+                        }
+                    }
+                    syncLayer(layers[i], { force: true, reset: reset }, noTouch);
+                }
+            });
+        }
+        function setMode(layer, mode) { unlocked(layer, function () { setModeTag(layer, mode); }); }
+
+        bEnable.onClick = function () {
+            var reset = ScriptUI.environment.keyboardState.shiftKey;
+            var comp = activeComp(), layers = selectedPrecomps(comp), picked = layers.length > 0;
+            if (!picked && comp) layers = layersUsing(comp).concat(retimedLayers(comp));
+            if (!layers.length) { alert("Select one or more precomp layers."); return; }
+            updateLayers(layers, reset, picked);
+        };
+
+        bAll.onClick = function () {
+            var reset = ScriptUI.environment.keyboardState.shiftKey, layers = [];
+            for (var i = 1; i <= app.project.numItems; i++) {
+                if (app.project.item(i) instanceof CompItem) layers = layers.concat(retimedLayers(app.project.item(i)));
+            }
+            if (!layers.length) { alert("No retimed layers in this project."); return; }
+            updateLayers(layers, reset, false);
+        };
+
+        bRemove.onClick = function () {
+            var layers = needPrecomps();
+            if (!layers.length) return;
+            run("Remove Retiming", function () {
+                for (var i = 0; i < layers.length; i++) removeRetiming(layers[i]);
+            });
+        };
+
+        bExtract.onClick = function () {
+            var replace = ScriptUI.environment.keyboardState.shiftKey;
+            var layers = needPrecomps();
+            if (!layers.length) return;
+            run("Extract All Markers", function () {
+                for (var i = 0; i < layers.length; i++) extractAll(layers[i], replace);
+            });
+        };
+
+        bRefresh.onClick = fillList;
+
+        // ---- updates ----
+        var uRow = w.add("group");
+        uRow.alignChildren = ["left", "center"];
+        var bUpd = uRow.add("button", undefined, "Check for Update");
+        var cbUpd = uRow.add("checkbox", undefined, "Auto");
+        cbUpd.helpTip = "Check once a day when the panel opens, and install new versions.";
+        cbUpd.value = getSetting("autoUpdate", "1") === "1";
+        cbUpd.onClick = function () { saveSetting("autoUpdate", cbUpd.value ? "1" : "0"); };
+        var stat = w.add("statictext", undefined, "v" + VERSION, { truncate: "end" });
+
+        function doUpdate(manual) {
+            var r = checkUpdate();
+            if (r.status !== "error") saveSetting("lastCheck", (new Date()).getTime());
+            stat.text = r.msg;
+            stat.helpTip = r.msg;
+            if (manual && r.status !== "updated") alert(r.msg);
+            if (r.status !== "updated") return;
+            stopTimer();
+            // Restart from the new copy without restarting After Effects.
+            if (w instanceof Panel) clearPanel(w); else w.close();
+            if (!runCached(thisObj)) buildUI(thisObj);
+        }
+        bUpd.onClick = function () {
+            if (!updateUrl()) {
+                var u = prompt("Address of Marker_Retime.jsx on your domain (https):", "https://");
+                if (!u) return;
+                if (!urlOk(u)) { alert("Please enter a full https address, without ? or spaces."); return; }
+                saveSetting("updateUrl", u);
+            }
+            doUpdate(true);
+        };
+
+        // ---- background timer ----
+        stopTimer();
+        var ticks = 0, inTick = false;
+        G.MarkerRetimeTick = function () {
+            if (inTick) return;
+            inTick = true;
+            try {
+                try { var alive = w.visible; } catch (gone) { stopTimer(); return; }
+                ticks++;
+                if (ticks === 2 && cbUpd.value && updateUrl()) {
+                    var last = parseFloat(getSetting("lastCheck", "0"));
+                    if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
+                }
+                if (cbAuto.value && autoSync()) fillList();
+            } catch (e) {
+                try { stat.text = "Auto-sync: " + e.toString(); } catch (e2) {}
+            } finally { inTick = false; }
+        };
+        G.MarkerRetimeTask = app.scheduleTask("if ($.global.MarkerRetimeTick) $.global.MarkerRetimeTick();", 1000, true);
+        if (w instanceof Window) w.onClose = function () { stopTimer(); };
+
+        w.onResizing = w.onResize = function () { this.layout.resize(); };
+        fillList();
+
+        if (w instanceof Window) { w.center(); w.show(); }
+        else { w.layout.layout(true); }
+    }
+
+    if (G.MarkerRetimeHost) thisObj = G.MarkerRetimeHost.host; // started by an older copy
+    else if (runCached(thisObj)) return;
+
+    buildUI(thisObj);
+
+})(this);
+// END_OF_MARKER_RETIME
