@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.0.0";
+    var VERSION = "2.1.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -205,14 +205,36 @@
         return (layer instanceof AVLayer) && (layer.source instanceof CompItem) && (isBaked(layer) || isLive(layer));
     }
 
+    // Also true for layers that only have extracted / inserted markers (Enable never pressed)
+    // and for layers set up with older versions of this script.
+    function isLinked(layer) {
+        if (!(layer instanceof AVLayer) || !(layer.source instanceof CompItem)) return false;
+        if (isRetimed(layer)) return true;
+        var lm = layer.property("ADBE Marker");
+        if (!lm || lm.numKeys === 0) return false;
+        var map = getSegments(layer.source).map;
+        for (var i = 1; i <= lm.numKeys; i++) {
+            var mv = lm.keyValue(i);
+            if (mv.getParameters().mr_s !== undefined) return true;
+            if (map.hasOwnProperty(parseComment(mv.comment).name)) return true;
+        }
+        return false;
+    }
+
     function retimedLayers(comp, sourceId) {
         var out = [];
         for (var i = 1; i <= comp.numLayers; i++) {
             var L = comp.layer(i);
-            if (L.comment.indexOf(TAG + ":") < 0 || !isRetimed(L)) continue;
-            if (sourceId === undefined || L.source.id === sourceId) out.push(L);
+            if (!(L instanceof AVLayer) || !(L.source instanceof CompItem)) continue;
+            if (sourceId !== undefined && L.source.id !== sourceId) continue;
+            if (sourceId !== undefined ? hasMarkersOrTag(L) : isLinked(L)) out.push(L);
         }
         return out;
+    }
+
+    // Cheap test for layers of a precomp that has just changed: names may no longer match.
+    function hasMarkersOrTag(layer) {
+        return isRetimed(layer) || layer.property("ADBE Marker").numKeys > 0;
     }
 
     function layersUsing(src) {
@@ -363,26 +385,67 @@
     }
 
     // Work out what must change, without touching the project.
-    // opt.added = new precomp segments, opt.reset = put every marker back to 100% speed
+    // opt.old   = segment list before the edit (when known)
+    // opt.added = new precomp segments, opt.fill = add every missing segment
+    // opt.reset = put every marker back to 100% speed
+    function listMap(list) {
+        var m = {};
+        for (var i = 0; i < list.length; i++) if (!m.hasOwnProperty(list[i].name)) m[list[i].name] = list[i];
+        return m;
+    }
+
+    // Does this layer play the precomp's segments at their original timing?
+    function followsTiming(layer, base, tol) {
+        var lm = layer.property("ADBE Marker"), k = layer.stretch / 100;
+        var map = listMap(base), found = 0, placed = 0;
+        for (var i = 1; i <= lm.numKeys; i++) {
+            var mv = lm.keyValue(i), q = mv.getParameters(), start = null;
+            if (q.mr_f === "1") return true;
+            var name = parseComment(mv.comment).name;
+            if (q.mr_s !== undefined) start = parseFloat(q.mr_s);
+            else if (map.hasOwnProperty(name)) start = map[name].start;
+            if (start === null) continue;
+            found++;
+            if (Math.abs(lm.keyTime(i) - (layer.startTime + start * k)) < tol) placed++;
+        }
+        if (placed === 0) return false;
+        return (placed >= base.length) || (placed >= 2 && placed === found);
+    }
+
+    // True if t is a segment boundary of the precomp
+    function isBoundary(S, src, t) {
+        if (Math.abs(src.duration - t) < 1e-3) return true;
+        for (var i = 0; i < S.list.length; i++) {
+            if (Math.abs(S.list[i].start - t) < 1e-3 || Math.abs(S.list[i].end - t) < 1e-3) return true;
+        }
+        return false;
+    }
+
     function planMarkers(layer, opt) {
         var S = getSegments(layer.source);
         var lm = layer.property("ADBE Marker");
         var k = layer.stretch / 100;
         var tol = layer.containingComp.frameDuration / 2;
-        var plan = { edit: [], remove: [], add: [] }, used = {}, follows = false;
+        var plan = { edit: [], remove: [], add: [] }, used = {};
+        var oldMap = opt.old ? listMap(opt.old) : {};
+        var follows = followsTiming(layer, opt.old ? opt.old : S.list, tol);
 
         for (var i = 1; i <= lm.numKeys; i++) {
             var mv = lm.keyValue(i), t = lm.keyTime(i);
             var p = parseComment(mv.comment), q = mv.getParameters();
-            var known = q.mr_s !== undefined;
+            var stored = q.mr_s !== undefined, known = stored;
             var oldS = parseFloat(q.mr_s), oldN = parseFloat(q.mr_n);
+            if (!stored && oldMap.hasOwnProperty(p.name)) { // made by an older version
+                known = true;
+                oldS = oldMap[p.name].start;
+                oldN = oldMap[p.name].end - oldS;
+            }
             var seg = S.map.hasOwnProperty(p.name) ? S.map[p.name] : null;
             var there = known ? segAt(S.list, oldS) : null;
             // Renamed in the precomp, or an unnamed "M3" whose number shifted
             if (there && (!seg || (seg.auto && there.auto))) seg = there;
 
-            var inPlace = known && (q.mr_f === "1") && (Math.abs(t - (layer.startTime + oldS * k)) < tol);
-            if (q.mr_f === "1") follows = true;
+            var inPlace = known && follows && (Math.abs(t - (layer.startTime + oldS * k)) < tol);
             if (!seg) {
                 if (inPlace) plan.remove.push(i); // extracted marker whose source was deleted
                 continue;
@@ -390,16 +453,22 @@
             used[seg.name] = true;
 
             var natural = seg.end - seg.start;
-            var changed = !known || Math.abs(oldS - seg.start) > 1e-4 || Math.abs(oldN - natural) > 1e-4;
+            var atHome = inPlace || (follows && Math.abs(t - (layer.startTime + seg.start * k)) < tol);
+            var changed = !stored || (atHome && q.mr_f !== "1") || Math.abs(oldS - seg.start) > 1e-4 || Math.abs(oldN - natural) > 1e-4;
             var comment = p.rev ? seg.name + REV : seg.name;
             if (comment !== mv.comment) { mv.comment = comment; changed = true; }
             var wasNatural = known && mv.duration > 0 && Math.abs(mv.duration - oldN * k) < tol;
+            // Older layer, unknown history: a length that ends on a precomp marker was the full segment.
+            if (opt.fill && atHome && q.mr_f !== "1" && mv.duration > 0 && isBoundary(S, layer.source, seg.start + mv.duration / k)) {
+                wasNatural = true;
+            }
+            if (stored && (Math.abs(oldS - seg.start) > 1e-4 || Math.abs(oldN - natural) > 1e-4)) plan.stale = true;
             if ((opt.reset || wasNatural) && Math.abs(mv.duration - natural * k) > 1e-4) {
                 mv.duration = natural * k;
                 changed = true;
             }
             if (!changed) continue;
-            remember(mv, seg, false);
+            remember(mv, seg, atHome);
             var newT = inPlace ? layer.startTime + seg.start * k : t;
             if (Math.abs(newT - t) > 1e-4) {
                 plan.remove.push(i);
@@ -410,6 +479,7 @@
         }
 
         var added = opt.added ? opt.added : [];
+        if (opt.fill) added = S.list;
         for (var a = 0; a < added.length; a++) {
             if (!follows || used[added[a].name]) continue;
             plan.add.push(extracted(layer, added[a]));
@@ -455,6 +525,7 @@
 
     // ---------------- auto-sync ----------------
 
+    var report = "";   // shown in the panel's status line
     var seenSource = {}, seenLayer = {}, beforeSync = {}, prevComp = null, prevId = null;
 
     function num(x) { return String(Math.round(x * 10000)); }
@@ -487,11 +558,11 @@
         return out;
     }
 
-    function autoSyncLayer(layer, added, touch) {
+    function autoSyncLayer(layer, added, old, touch) {
         var key = layerKey(layer), sig = layerSig(layer);
         if (beforeSync[key] === sig) { seenLayer[key] = sig; return; } // the user pressed Undo on our sync
         beforeSync[key] = sig;
-        syncLayer(layer, { added: added }, touch);
+        syncLayer(layer, { added: added, old: old }, touch);
         seenLayer[key] = layerSig(layer);
         if (seenLayer[key] === sig) beforeSync[key] = null;
     }
@@ -501,13 +572,17 @@
         seenSource[comp.id] = list;
         if (old && sourceSig(old) !== sourceSig(list)) {
             var added = newSegments(old, list), users = layersUsing(comp);
-            for (i = 0; i < users.length; i++) autoSyncLayer(users[i], added, touch);
+            for (i = 0; i < users.length; i++) autoSyncLayer(users[i], added, old, touch);
         }
         var own = retimedLayers(comp);
         for (i = 0; i < own.length; i++) {
             var key = layerKey(own[i]);
-            if (!seenLayer.hasOwnProperty(key)) seenLayer[key] = layerSig(own[i]); // first look: baseline only
-            else if (seenLayer[key] !== layerSig(own[i])) autoSyncLayer(own[i], null, touch);
+            if (!seenLayer.hasOwnProperty(key)) {
+                seenLayer[key] = layerSig(own[i]);
+                // First look: only act when the precomp was edited while the panel was closed
+                if (planMarkers(own[i], {}).stale) autoSyncLayer(own[i], null, null, touch);
+            }
+            else if (seenLayer[key] !== layerSig(own[i])) autoSyncLayer(own[i], null, null, touch);
         }
         return !!old && sourceSig(old) !== sourceSig(list);
     }
@@ -519,10 +594,13 @@
         function touch() { if (!open) { app.beginUndoGroup("Marker Retime: auto-sync"); open = true; } }
         try {
             if (prevComp && prevId !== (c ? c.id : null)) { try { checkComp(prevComp, touch); } catch (e) {} } // may be deleted
+            var newComp = !!c && prevId !== c.id;
             prevComp = c;
             prevId = c ? c.id : null;
             if (c) changed = checkComp(c, touch);
         } finally { if (open) app.endUndoGroup(); }
+        if (open) report = "Synced " + (new Date()).toTimeString().substr(0, 8);
+        else if (c && newComp) report = "Watching \"" + c.name + "\": " + layersUsing(c).length + " outer layer(s)";
         return changed;
     }
 
@@ -546,7 +624,7 @@
         var old = getSegments(src).list;
         src.markerProperty.setValueAtTime(st, new MarkerValue(name));
         var list = getSegments(src).list, users = layersUsing(src);
-        for (var i = 0; i < users.length; i++) syncLayer(users[i], { added: newSegments(old, list) }, noTouch);
+        for (var i = 0; i < users.length; i++) syncLayer(users[i], { added: newSegments(old, list), old: old }, noTouch);
         seenSource[src.id] = list;
     }
 
@@ -626,7 +704,7 @@
         bAdd.helpTip = "Adds a named marker inside the selected precomp at the frame currently shown.\nNo precomp selected: adds a comp marker.";
 
         var bEnable = w.add("button", undefined, "Enable / Update Retiming");
-        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
+        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\nLayers at the original timing also get missing markers.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
         var bAll = w.add("button", undefined, "Update All in Project");
         bAll.helpTip = "Re-syncs every retimed layer in every comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
         var cbAuto = w.add("checkbox", undefined, "Auto-sync when markers change");
@@ -690,7 +768,7 @@
                             setMode(layers[i], rbBake.value ? "bake" : "live");
                         }
                     }
-                    syncLayer(layers[i], { force: true, reset: reset }, noTouch);
+                    syncLayer(layers[i], { force: true, reset: reset, fill: true }, noTouch);
                 }
             });
         }
@@ -777,7 +855,9 @@
                     var last = parseFloat(getSetting("lastCheck", "0"));
                     if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
                 }
+                report = "";
                 if (cbAuto.value && autoSync()) fillList();
+                if (report) { stat.text = "v" + VERSION + " | " + report; stat.helpTip = stat.text; }
             } catch (e) {
                 try { stat.text = "Auto-sync: " + e.toString(); } catch (e2) {}
             } finally { inTick = false; }
