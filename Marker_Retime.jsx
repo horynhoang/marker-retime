@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.3.0";
+    var VERSION = "2.4.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -32,6 +32,19 @@
     // ---------------- updater ----------------
 
     function cacheFile() { return new File(Folder.userData.fsName + "/MarkerRetime/Marker_Retime.jsx"); }
+
+    // Diagnostic log, on this computer only: <user data>/MarkerRetime/log.txt
+    function log(text) {
+        try {
+            var f = new File(Folder.userData.fsName + "/MarkerRetime/log.txt");
+            if (!f.parent.exists) f.parent.create();
+            f.encoding = "UTF-8";
+            if (!f.open(f.exists && f.length < 200000 ? "a" : "w")) return;
+            f.writeln((new Date()).toString().substr(4, 20) + " | " + text);
+            f.close();
+        } catch (e) {}
+    }
+    function errText(e) { return e.toString() + (e.line ? " (line " + e.line + ")" : ""); }
 
     function readText(f) {
         f.encoding = "UTF-8";
@@ -536,6 +549,9 @@
             if (!opt.fill && known0 !== null && isKnown(known0, added[a].start)) continue;
             plan.add.push(extracted(layer, added[a]));
         }
+        plan.follows = follows;
+        plan.missing = [];
+        for (var u = 0; u < S.list.length; u++) if (!used[S.list[u].name]) plan.missing.push(S.list[u].name);
         plan.known = null;
         if (follows && (opt.first || opt.fill || opt.old || known0 !== null) && known0 !== knownText(S.list)) {
             plan.known = knownText(S.list);
@@ -582,7 +598,7 @@
 
     // ---------------- auto-sync ----------------
 
-    var projectPath = null;
+    var projectPath = null, notice = "";
     var report = "";   // shown in the panel's status line
     var seenSource = {}, seenLayer = {}, beforeSync = {}, prevComp = null, prevId = null;
 
@@ -621,16 +637,35 @@
     function firstLook(layer, touch) {
         var key = layerKey(layer);
         if (seenLayer.hasOwnProperty(key)) return false;
-        seenLayer[key] = layerSig(layer);
         var plan = planMarkers(layer, { first: true });
-        if (plan.stale || plan.add.length || plan.known !== null) {
+        var oldKeys = isBaked(layer) && !keysMatch(layer, computeKeys(layer));
+        log("  layer \"" + layer.name + "\" in \"" + layer.containingComp.name + "\": tag=" + layer.comment +
+            " follows=" + plan.follows + " markers=" + layer.property("ADBE Marker").numKeys +
+            " segments=" + getSegments(layer.source).list.length + " stale=" + !!plan.stale +
+            " add=" + plan.add.length + " missing=[" + plan.missing.join(",") + "] oldKeys=" + oldKeys);
+        if (plan.stale || plan.add.length || plan.known !== null || oldKeys) {
             syncLayer(layer, { first: true }, touch);
-            seenLayer[key] = layerSig(layer);
         }
+        seenLayer[key] = layerSig(layer); // only once it worked
         return true;
     }
 
-    function resetSession() { seenSource = {}; seenLayer = {}; beforeSync = {}; prevComp = null; prevId = null; }
+    // One failing layer must not stop the others, and is tried again on the next ticks.
+    var failures = {};
+    function guarded(layer, fn) {
+        var key = "?";
+        try { key = layerKey(layer); if (failures[key] >= 5) return true; fn(); failures[key] = 0; return true; }
+        catch (e) {
+            failures[key] = (failures[key] ? failures[key] : 0) + 1;
+            delete seenLayer[key];
+            delete beforeSync[key];
+            report = "Sync error: " + errText(e);
+            log("  ERROR on layer " + key + ": " + errText(e));
+            return false;
+        }
+    }
+
+    function resetSession() { seenSource = {}; seenLayer = {}; beforeSync = {}; failures = {}; prevComp = null; prevId = null; }
 
     function autoSyncLayer(layer, added, old, touch) {
         var key = layerKey(layer), sig = layerSig(layer);
@@ -643,21 +678,33 @@
 
     function checkComp(comp, touch) {
         var i, list = getSegments(comp).list, old = seenSource[comp.id];
-        seenSource[comp.id] = list;
-        var users, changed = !!old && sourceSig(old) !== sourceSig(list);
+        var users, ok = true, changed = !!old && sourceSig(old) !== sourceSig(list);
         if (!old || changed) {
-            var added = old ? newSegments(old, list) : null;
+            var added = old ? newSegments(old, list) : null, waiting = [];
             users = layersUsing(comp);
+            log((changed ? "markers changed in \"" : "first look at \"") + comp.name + "\": " + list.length +
+                " markers, " + users.length + " outer layer(s), new=" + (added ? added.length : "-"));
             for (i = 0; i < users.length; i++) {
-                if (old && seenLayer.hasOwnProperty(layerKey(users[i]))) autoSyncLayer(users[i], added, old, touch);
-                else if (old) { syncLayer(users[i], { added: added, old: old }, touch); seenLayer[layerKey(users[i])] = layerSig(users[i]); }
-                else firstLook(users[i], touch);
+                ok = guarded(users[i], function () {
+                    var L = users[i];
+                    if (old && seenLayer.hasOwnProperty(layerKey(L))) autoSyncLayer(L, added, old, touch);
+                    else if (old) { syncLayer(L, { added: added, old: old }, touch); seenLayer[layerKey(L)] = layerSig(L); }
+                    else firstLook(L, touch);
+                    if (changed && added.length && isLinked(L) && planMarkers(L, {}).missing.length) waiting.push(L.name);
+                }) && ok;
+            }
+            if (waiting.length) {
+                notice = "New marker not placed on \"" + waiting[0] + "\" (arranged by hand): click it in the list";
+                log("  hand-arranged, not added: " + waiting.join(", "));
             }
         }
+        if (ok) seenSource[comp.id] = list; // otherwise try again on the next tick
         var own = retimedLayers(comp);
         for (i = 0; i < own.length; i++) {
-            if (firstLook(own[i], touch)) continue;
-            if (seenLayer[layerKey(own[i])] !== layerSig(own[i])) autoSyncLayer(own[i], null, null, touch);
+            guarded(own[i], function () {
+                if (firstLook(own[i], touch)) return;
+                if (seenLayer[layerKey(own[i])] !== layerSig(own[i])) autoSyncLayer(own[i], null, null, touch);
+            });
         }
         return changed;
     }
@@ -666,7 +713,11 @@
     function autoSync() {
         if (!app.project || app.project.renderQueue.rendering) return false;
         var path = app.project.file ? app.project.file.fsName : "";
-        if (path !== projectPath) { resetSession(); projectPath = path; }
+        if (path !== projectPath) {
+            resetSession();
+            projectPath = path;
+            log("project: " + (app.project.file ? app.project.file.displayName : "(not saved)"));
+        }
         var c = activeComp(), open = false, changed = false;
         function touch() { if (!open) { app.beginUndoGroup("Marker Retime: auto-sync"); open = true; } }
         try {
@@ -676,7 +727,10 @@
             prevId = c ? c.id : null;
             if (c) changed = checkComp(c, touch);
         } finally { if (open) app.endUndoGroup(); }
-        if (open) report = "Synced " + (new Date()).toTimeString().substr(0, 8);
+        if (open) log("  written to project");
+        if (report) return changed; // an error to show
+        if (notice) { report = notice; notice = ""; }
+        else if (open) report = "Synced " + (new Date()).toTimeString().substr(0, 8);
         else if (c && newComp) report = "Watching \"" + c.name + "\": " + layersUsing(c).length + " outer layer(s)";
         return changed;
     }
@@ -750,7 +804,7 @@
     function run(undoName, fn) {
         app.beginUndoGroup(undoName);
         try { fn(); }
-        catch (e) { say(TAG + " error:\n" + e.toString() + (e.line ? " (line " + e.line + ")" : "")); }
+        catch (e) { log("ERROR in " + undoName + ": " + errText(e)); say(TAG + " error:\n" + errText(e)); }
         finally { app.endUndoGroup(); }
     }
 
@@ -863,6 +917,7 @@
 
         var busy = false;
         list.onChange = function () {
+            wake();
             if (busy || !list.selection) return;
             var name = list.selection.segName;
             var ks = ScriptUI.environment.keyboardState;
@@ -891,6 +946,7 @@
         }
 
         bAdd.onClick = function () { 
+            wake();
             report = "";
             run("Add Marker", addSourceMarker);
             if (report) status(report);
@@ -912,6 +968,7 @@
         function setMode(layer, mode) { unlocked(layer, function () { setModeTag(layer, mode); }); }
 
         bEnable.onClick = function () {
+            wake();
             var reset = ScriptUI.environment.keyboardState.shiftKey;
             var comp = activeComp(), layers = selectedPrecomps(comp), picked = layers.length > 0;
             if (!picked && comp) layers = layersUsing(comp).concat(retimedLayers(comp));
@@ -920,6 +977,7 @@
         };
 
         bAll.onClick = function () {
+            wake();
             var reset = ScriptUI.environment.keyboardState.shiftKey, layers = [];
             for (var i = 1; i <= app.project.numItems; i++) {
                 if (app.project.item(i) instanceof CompItem) layers = layers.concat(retimedLayers(app.project.item(i)));
@@ -937,6 +995,7 @@
         };
 
         bExtract.onClick = function () {
+            wake();
             var replace = ScriptUI.environment.keyboardState.shiftKey;
             var layers = needPrecomps();
             if (!layers.length) return;
@@ -991,6 +1050,7 @@
             try {
                 lastTick = (new Date()).getTime();
                 ticks++;
+                if (ticks === 1) log("timer running, auto-sync=" + cbAuto.value);
                 if (ticks === 2 && cbUpd.value && updateUrl()) {
                     var last = parseFloat(getSetting("lastCheck", "0"));
                     if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
@@ -1000,7 +1060,8 @@
                 fillList(); // follows the selection
                 if (report) status(report);
             } catch (e) {
-                try { stat.text = "Auto-sync: " + e.toString(); } catch (e2) {}
+                log("ERROR in timer: " + errText(e));
+                try { stat.text = "Auto-sync: " + errText(e); } catch (e2) {}
             } finally { inTick = false; }
         };
         var myTick = G.MarkerRetimeTick2;
@@ -1011,7 +1072,8 @@
             G.MarkerRetimeTask2 = app.scheduleTask("if ($.global.MarkerRetimeTick2) $.global.MarkerRetimeTick2();", 1000, true);
         }
         // If the timer ever dies (panel hidden, project closed), using the panel revives it.
-        function wake() { if ((new Date()).getTime() - lastTick > 5000) { inTick = false; startTimer(); } }
+        function wake() { if (lastTick && (new Date()).getTime() - lastTick > 5000) log("timer was stopped; restarted"); if ((new Date()).getTime() - lastTick > 5000) { inTick = false; startTimer(); } }
+        log("---- panel opened, v" + VERSION + ", After Effects " + app.version);
         startTimer();
         resumeTimer = startTimer;
         w.onActivate = wake;
