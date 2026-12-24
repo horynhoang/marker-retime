@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.5.0";
+    var VERSION = "2.6.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -1036,6 +1036,7 @@
 
         function doUpdate(manual) {
             var r = checkUpdate();
+            log("update check: " + r.status + ", " + r.msg);
             if (r.status !== "error") saveSetting("lastCheck", (new Date()).getTime());
             stat.text = r.msg;
             stat.helpTip = r.msg;
@@ -1061,7 +1062,7 @@
         stopTimer();
         if (G.MarkerRetimeTask) { try { app.cancelTask(G.MarkerRetimeTask); } catch (old1) {} }
         G.MarkerRetimeTask = 0;
-        var ticks = 0, inTick = false, lastTick = 0;
+        var ticks = 0, updateAsked = false, inTick = false, lastTick = 0;
         G.MarkerRetimeTick2 = function () {
             if (inTick) return;
             inTick = true;
@@ -1069,7 +1070,10 @@
                 lastTick = (new Date()).getTime();
                 ticks++;
                 if (ticks === 1) log("timer running, auto-sync=" + cbAuto.value);
-                if (ticks === 2 && cbUpd.value && updateUrl()) {
+                // Stay out of the way during startup and on the Home screen
+                if (!activeComp() && !prevComp) return;
+                if (!updateAsked && cbUpd.value && updateUrl()) {
+                    updateAsked = true;
                     var last = parseFloat(getSetting("lastCheck", "0"));
                     if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
                 }
@@ -1090,11 +1094,15 @@
             G.MarkerRetimeTask2 = app.scheduleTask("if ($.global.MarkerRetimeTick2) $.global.MarkerRetimeTick2();", 1000, true);
         }
         // If the timer ever dies (panel hidden, project closed), using the panel revives it.
-        function wake() { if (lastTick && (new Date()).getTime() - lastTick > 5000) log("timer was stopped; restarted"); if ((new Date()).getTime() - lastTick > 5000) { inTick = false; startTimer(); } }
+        // After Effects drops the timer when a project is opened.
+        var myId = (G.MarkerRetimeId ? G.MarkerRetimeId : 0) + 1;
+        G.MarkerRetimeId = myId;
+        function wake() { if (G.MarkerRetimeId !== myId) return; if (lastTick && (new Date()).getTime() - lastTick > 5000) log("timer was stopped; restarted"); if ((new Date()).getTime() - lastTick > 5000) { inTick = false; startTimer(); } }
         log("---- panel opened, v" + VERSION + ", After Effects " + app.version);
         startTimer();
         resumeTimer = startTimer;
         w.onActivate = wake;
+        try { w.addEventListener("mouseover", wake); } catch (noEvents) {}
         bRefresh.onClick = function () { wake(); fillList(true); };
         if (w instanceof Window) w.onClose = function () { stopTimer(); };
 
