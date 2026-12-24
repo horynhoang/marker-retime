@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.8.0";
+    var VERSION = "2.7.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -81,15 +81,15 @@
         var f = cacheFile();
         if (!f.exists || !isNewer(versionOf(readText(f)), VERSION)) return false;
         G.MarkerRetimeHost = { host: host };
-        var err = null;
-        try { $.evalFile(f); } catch (e) { err = e; }
-        G.MarkerRetimeHost = null;
-        if (!err) return true;
-        try { f.remove(); } catch (e1) {}
-        stopTimer();
-        if (host instanceof Panel) clearPanel(host);
-        say("Marker Retime: the downloaded update failed and was removed.\n" + err.toString());
-        return false;
+        try { $.evalFile(f); return true; }
+        catch (e) {
+            try { f.remove(); } catch (e1) {}
+            stopTimer();
+            if (host instanceof Panel) clearPanel(host);
+            say("Marker Retime: the downloaded update failed and was removed.\n" + e.toString());
+            return false;
+        }
+        finally { G.MarkerRetimeHost = null; }
     }
 
     function updateUrl() { return UPDATE_URL ? UPDATE_URL : getSetting("updateUrl", ""); }
@@ -143,11 +143,7 @@
     function modal(fn) {
         var again = resumeTimer;
         if (again) stopTimer();
-        var result, err = null;
-        try { result = fn(); } catch (e) { err = e; }
-        if (again) again();
-        if (err) throw err;
-        return result;
+        try { return fn(); } finally { if (again) again(); }
     }
     function say(text) { modal(function () { alert(text); }); }
     function ask(text, def) { return modal(function () { return prompt(text, def); }); }
@@ -1087,32 +1083,31 @@
         if (G.MarkerRetimeTask) { try { app.cancelTask(G.MarkerRetimeTask); } catch (old1) {} }
         G.MarkerRetimeTask = 0;
         var ticks = 0, updateAsked = false, inTick = false, lastTick = 0;
-        function tickBody() {
-            ticks++;
-            if (ticks === 1) log("timer running, auto-sync=" + cbAuto.value);
-            if (ticks % 300 === 0) log("timer alive");
-            if (!activeComp() && !prevComp) return;
-            if (!updateAsked && cbUpd.value && updateUrl()) {
-                updateAsked = true;
-                var last = parseFloat(getSetting("lastCheck", "0"));
-                if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
-            }
-            report = "";
-            if (cbAuto.value) autoSync();
-            fillList(); // follows the selection
-            if (report) status(report);
-        }
-        function myTick() {
+        G.MarkerRetimeTick2 = function () {
             if (inTick) return;
             inTick = true;
-            lastTick = (new Date()).getTime();
-            try { tickBody(); }
-            catch (e) {
+            try {
+                lastTick = (new Date()).getTime();
+                ticks++;
+                if (ticks % 300 === 0) log("timer alive");
+                if (ticks === 1) log("timer running, auto-sync=" + cbAuto.value);
+                // Stay out of the way during startup and on the Home screen
+                if (!activeComp() && !prevComp) return;
+                if (!updateAsked && cbUpd.value && updateUrl()) {
+                    updateAsked = true;
+                    var last = parseFloat(getSetting("lastCheck", "0"));
+                    if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
+                }
+                report = "";
+                if (cbAuto.value) autoSync();
+                fillList(); // follows the selection
+                if (report) status(report);
+            } catch (e) {
                 log("ERROR in timer: " + errText(e));
                 try { stat.text = "Auto-sync: " + errText(e); } catch (e2) {}
-            }
-            inTick = false;
-        }
+            } finally { inTick = false; }
+        };
+        var myTick = G.MarkerRetimeTick2;
         function startTimer() {
             stopTimer();
             G.MarkerRetimeTick2 = myTick;
@@ -1125,13 +1120,12 @@
         G.MarkerRetimeId = myId;
         var lastWake = 0;
         function wake() {
-            if (G.MarkerRetimeId !== myId) return;
+            if (G.MarkerRetimeId !== myId || inTick) return;
             var now = (new Date()).getTime();
-            if (now - lastWake < 400 || !activeComp()) return; // nothing to do before a comp is open
+            if (now - lastWake < 400) return;
             lastWake = now;
             if (now - lastTick > 3000) {
-                log(lastTick ? "timer was stopped; restarted" : "first use, starting timer");
-                inTick = false;
+                log("timer was stopped; restarted");
                 startTimer();
                 myTick(); // sync right away
             } else {
@@ -1139,8 +1133,8 @@
             }
         }
         log("---- panel opened, v" + VERSION + ", After Effects " + app.version);
-        // Nothing runs in the background until the panel is used with a comp open.
-        resumeTimer = function () { if (lastTick) startTimer(); };
+        startTimer();
+        resumeTimer = startTimer;
         w.onActivate = wake;
         try { w.addEventListener("mouseover", wake); } catch (noEvents) {}
         bRefresh.onClick = function () { wake(); fillList(true); };
@@ -1148,18 +1142,6 @@
 
         w.onResizing = w.onResize = function () { this.layout.resize(); };
         fillList();
-
-        // Every button reports to the log and never fails silently.
-        function safe(b, name) {
-            var fn = b.onClick;
-            b.onClick = function () {
-                log("button: " + name);
-                try { fn(); }
-                catch (e) { log("ERROR in " + name + ": " + errText(e)); say(name + ": " + errText(e)); }
-            };
-        }
-        safe(bAdd, "Add Marker"); safe(bEnable, "Enable / Update"); safe(bAll, "Update All");
-        safe(bRemove, "Remove"); safe(bExtract, "Extract All"); safe(bRefresh, "Refresh"); safe(bUpd, "Check for Update");
 
         if (w instanceof Window) { w.center(); w.show(); }
         else { w.layout.layout(true); }
