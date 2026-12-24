@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.4.0";
+    var VERSION = "2.5.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -490,11 +490,14 @@
         var plan = { edit: [], remove: [], add: [] }, used = {};
         var oldMap = opt.old ? listMap(opt.old) : {};
         var follows = followsTiming(layer, opt.old ? opt.old : S.list, tol);
+        var mine = isRetimed(layer), withParams = 0; // is this layer driven by this script at all?
 
         for (var i = 1; i <= lm.numKeys; i++) {
             var mv = lm.keyValue(i), t = lm.keyTime(i);
             var p = parseComment(mv.comment), q = mv.getParameters();
             var stored = q.mr_s !== undefined, known = stored;
+            if (stored) withParams++;
+            if (stored || S.map.hasOwnProperty(p.name) || oldMap.hasOwnProperty(p.name)) mine = true;
             var oldS = parseFloat(q.mr_s), oldN = parseFloat(q.mr_n);
             if (!stored && oldMap.hasOwnProperty(p.name)) { // made by an older version
                 known = true;
@@ -539,25 +542,40 @@
             }
         }
 
-        // Which precomp segments are new to this layer?
+        // Which precomp segments are new to this layer? New ones are always added at the
+        // same time as in the precomp, also on layers arranged by hand.
         var known0 = getKnown(layer), added = opt.added ? opt.added : [];
-        if (opt.fill) added = S.list;
+        if (opt.fill && (follows || known0 !== null)) added = S.list;
         else if (!opt.added && known0 !== null) added = S.list;
         else if (!opt.added && opt.first && allInPlace(layer, S.list, tol)) added = S.list; // saved by an older version
-        for (var a = 0; a < added.length; a++) {
-            if (!follows || used[added[a].name]) continue;
-            if (!opt.fill && known0 !== null && isKnown(known0, added[a].start)) continue;
-            plan.add.push(extracted(layer, added[a]));
+        plan.blocked = [];
+        for (var a = 0; a < added.length && mine; a++) {
+            if (used[added[a].name]) continue;
+            if (!(opt.fill && follows) && known0 !== null && isKnown(known0, added[a].start)) continue;
+            var item = extracted(layer, added[a]);
+            if (occupied(lm, item.t, tol, plan.remove)) plan.blocked.push(added[a].name); // never overwrite a marker
+            else { plan.add.push(item); plan.fresh = added[a].name; }
         }
+        plan.withParams = withParams;
         plan.follows = follows;
         plan.missing = [];
         for (var u = 0; u < S.list.length; u++) if (!used[S.list[u].name]) plan.missing.push(S.list[u].name);
         plan.known = null;
-        if (follows && (opt.first || opt.fill || opt.old || known0 !== null) && known0 !== knownText(S.list)) {
+        if (mine && (opt.first || opt.fill || opt.old || known0 !== null) && known0 !== knownText(S.list)) {
             plan.known = knownText(S.list);
         }
         plan.empty = plan.known === null && !plan.edit.length && !plan.remove.length && !plan.add.length;
         return plan;
+    }
+
+    function occupied(lm, t, tol, removed) {
+        for (var i = 1; i <= lm.numKeys; i++) {
+            if (Math.abs(lm.keyTime(i) - t) >= tol) continue;
+            var gone = false;
+            for (var j = 0; j < removed.length; j++) if (removed[j] === i) gone = true;
+            if (!gone) return true;
+        }
+        return false;
     }
 
     function extracted(layer, seg) {
@@ -578,7 +596,12 @@
 
     // touch() is called before the first write only, so nothing-to-do leaves no undo step.
     function syncLayer(layer, opt, touch) {
-        unlockedIfNeeded(layer, planMarkers(layer, opt), touch);
+        var plan = planMarkers(layer, opt);
+        unlockedIfNeeded(layer, plan, touch);
+        if (plan.add.length || plan.blocked.length) {
+            log("  \"" + layer.name + "\": added/moved " + plan.add.length + ", blocked=[" + plan.blocked.join(",") + "]");
+        }
+        if (plan.blocked.length) notice = "\"" + plan.blocked[0] + "\" not added: \"" + layer.name + "\" already has a marker at that time";
         if (isBaked(layer)) {
             var k = computeKeys(layer);
             if (opt.force || !keysMatch(layer, k)) { touch(); unlocked(layer, function () { bake(layer, k); }); }
@@ -640,7 +663,7 @@
         var plan = planMarkers(layer, { first: true });
         var oldKeys = isBaked(layer) && !keysMatch(layer, computeKeys(layer));
         log("  layer \"" + layer.name + "\" in \"" + layer.containingComp.name + "\": tag=" + layer.comment +
-            " follows=" + plan.follows + " markers=" + layer.property("ADBE Marker").numKeys +
+            " follows=" + plan.follows + " markers=" + layer.property("ADBE Marker").numKeys + " remembered=" + plan.withParams +
             " segments=" + getSegments(layer.source).list.length + " stale=" + !!plan.stale +
             " add=" + plan.add.length + " missing=[" + plan.missing.join(",") + "] oldKeys=" + oldKeys);
         if (plan.stale || plan.add.length || plan.known !== null || oldKeys) {
@@ -680,7 +703,7 @@
         var i, list = getSegments(comp).list, old = seenSource[comp.id];
         var users, ok = true, changed = !!old && sourceSig(old) !== sourceSig(list);
         if (!old || changed) {
-            var added = old ? newSegments(old, list) : null, waiting = [];
+            var added = old ? newSegments(old, list) : null;
             users = layersUsing(comp);
             log((changed ? "markers changed in \"" : "first look at \"") + comp.name + "\": " + list.length +
                 " markers, " + users.length + " outer layer(s), new=" + (added ? added.length : "-"));
@@ -690,12 +713,7 @@
                     if (old && seenLayer.hasOwnProperty(layerKey(L))) autoSyncLayer(L, added, old, touch);
                     else if (old) { syncLayer(L, { added: added, old: old }, touch); seenLayer[layerKey(L)] = layerSig(L); }
                     else firstLook(L, touch);
-                    if (changed && added.length && isLinked(L) && planMarkers(L, {}).missing.length) waiting.push(L.name);
                 }) && ok;
-            }
-            if (waiting.length) {
-                notice = "New marker not placed on \"" + waiting[0] + "\" (arranged by hand): click it in the list";
-                log("  hand-arranged, not added: " + waiting.join(", "));
             }
         }
         if (ok) seenSource[comp.id] = list; // otherwise try again on the next tick
@@ -849,7 +867,7 @@
         bAdd.helpTip = "Adds a named marker inside the selected precomp at the frame currently shown.\nNo precomp selected: adds a comp marker.";
 
         var bEnable = w.add("button", undefined, "Enable / Update Retiming");
-        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\nLayers at the original timing also get missing markers.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
+        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\nNew precomp markers are added at the same time as in the precomp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
         var bAll = w.add("button", undefined, "Update All in Project");
         bAll.helpTip = "Re-syncs every retimed layer in every comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
         var cbAuto = w.add("checkbox", undefined, "Auto-sync when markers change");
