@@ -8,8 +8,11 @@
 //   * Layer marker DURATION = how long the segment takes. Duration 0 = normal speed.
 //
 // Modes:  LIVE = expression on Time Remap.   BAKE = real keyframes (fastest).
-// Auto-sync: while the panel is open, marker edits in a precomp are pushed to
-//            every retimed layer that uses it, in any comp.
+//
+// Independent by design:
+//   * Only layers on which "Enable / Update Retiming" was pressed are read or changed.
+//   * No background timer and no scheduled tasks, so nothing is shared with other scripts.
+//     Marker edits are picked up when the pointer enters this panel or a button is used.
 //
 // Install once: copy to .../Adobe After Effects <ver>/Support Files/Scripts/ScriptUI Panels/
 // Updates are stored in the user data folder, so they need no admin rights.
@@ -20,7 +23,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.7.0";
+    var VERSION = "3.0.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -28,6 +31,7 @@
     var SECTION = "MarkerRetime";
     var END_MARK = "// END_OF_MARKER_RETIME";
     var G = $.global;
+    var NOT_ENABLED = "This layer does not use Marker Retime yet.\nSelect it and press \"Enable / Update Retiming\" first.";
 
     // ---------------- updater ----------------
 
@@ -84,7 +88,6 @@
         try { $.evalFile(f); return true; }
         catch (e) {
             try { f.remove(); } catch (e1) {}
-            stopTimer();
             if (host instanceof Panel) clearPanel(host);
             say("Marker Retime: the downloaded update failed and was removed.\n" + e.toString());
             return false;
@@ -138,21 +141,8 @@
         return { status: "updated", msg: "Updated to v" + v };
     }
 
-    // Dialogs: the background timer must not fire while one is open.
-    var resumeTimer = null;
-    function modal(fn) {
-        var again = resumeTimer;
-        if (again) stopTimer();
-        try { return fn(); } finally { if (again) again(); }
-    }
-    function say(text) { modal(function () { alert(text); }); }
-    function ask(text, def) { return modal(function () { return prompt(text, def); }); }
-
-    function stopTimer() {
-        if (G.MarkerRetimeTask2) { try { app.cancelTask(G.MarkerRetimeTask2); } catch (e) {} }
-        G.MarkerRetimeTask2 = 0;
-        G.MarkerRetimeTick2 = null;
-    }
+    function say(text) { alert(text); }
+    function ask(text, def) { return prompt(text, def); }
 
     // ---------------- helpers ----------------
 
@@ -240,40 +230,23 @@
         return layer.comment.indexOf(TAG + ":bake") >= 0;
     }
     function isLive(layer) { return layer.comment.indexOf(TAG + ":live") >= 0; }
+    // The one rule for touching a layer: it was enabled with this panel, and no other
+    // tool has taken over its Time Remap since.
     function isRetimed(layer) {
-        return (layer instanceof AVLayer) && (layer.source instanceof CompItem) && (isBaked(layer) || isLive(layer));
-    }
-
-    // Also true for layers that only have extracted / inserted markers (Enable never pressed)
-    // and for layers set up with older versions of this script.
-    function isLinked(layer) {
         if (!(layer instanceof AVLayer) || !(layer.source instanceof CompItem)) return false;
-        if (isRetimed(layer)) return true;
-        var lm = layer.property("ADBE Marker");
-        if (!lm || lm.numKeys === 0) return false;
-        var map = getSegments(layer.source).map;
-        for (var i = 1; i <= lm.numKeys; i++) {
-            var mv = lm.keyValue(i);
-            if (mv.getParameters().mr_s !== undefined) return true;
-            if (map.hasOwnProperty(parseComment(mv.comment).name)) return true;
-        }
-        return false;
+        if (layer.comment.indexOf(TAG + ":") < 0) return false;
+        if (isBaked(layer)) return true;
+        if (!isLive(layer) || !layer.timeRemapEnabled) return false;
+        return layer.property("ADBE Time Remapping").expression.indexOf("// " + TAG) === 0;
     }
 
     function retimedLayers(comp, sourceId) {
         var out = [];
         for (var i = 1; i <= comp.numLayers; i++) {
             var L = comp.layer(i);
-            if (!(L instanceof AVLayer) || !(L.source instanceof CompItem)) continue;
-            if (sourceId !== undefined && L.source.id !== sourceId) continue;
-            if (sourceId !== undefined ? hasMarkersOrTag(L) : isLinked(L)) out.push(L);
+            if (isRetimed(L) && (sourceId === undefined || L.source.id === sourceId)) out.push(L);
         }
         return out;
-    }
-
-    // Cheap test for layers of a precomp that has just changed: names may no longer match.
-    function hasMarkersOrTag(layer) {
-        return isRetimed(layer) || layer.property("ADBE Marker").numKeys > 0;
     }
 
     function layersUsing(src) {
@@ -490,14 +463,13 @@
         var plan = { edit: [], remove: [], add: [] }, used = {};
         var oldMap = opt.old ? listMap(opt.old) : {};
         var follows = followsTiming(layer, opt.old ? opt.old : S.list, tol);
-        var mine = isRetimed(layer), withParams = 0; // is this layer driven by this script at all?
+        var mine = !!opt.enable || isRetimed(layer), withParams = 0;
 
         for (var i = 1; i <= lm.numKeys; i++) {
             var mv = lm.keyValue(i), t = lm.keyTime(i);
             var p = parseComment(mv.comment), q = mv.getParameters();
             var stored = q.mr_s !== undefined, known = stored;
             if (stored) withParams++;
-            if (stored || S.map.hasOwnProperty(p.name) || oldMap.hasOwnProperty(p.name)) mine = true;
             var oldS = parseFloat(q.mr_s), oldN = parseFloat(q.mr_n);
             if (!stored && oldMap.hasOwnProperty(p.name)) { // made by an older version
                 known = true;
@@ -829,25 +801,20 @@
     // Layers in the active comp that play the precomp shown in the list: the selected ones,
     // else the only one there is. Other selected layers are never touched.
     function targetLayers(srcId) {
-        var comp = activeComp(), picked = [], all = [], retimed = [];
+        var comp = activeComp(), picked = [], i;
         if (!comp || srcId === null) return [];
-        var sel = selectedPrecomps(comp), i;
-        for (i = 0; i < sel.length; i++) if (sel[i].source.id === srcId) picked.push(sel[i]);
+        var all = retimedLayers(comp, srcId);
+        for (i = 0; i < all.length; i++) if (all[i].selected) picked.push(all[i]);
         if (picked.length) return picked;
-        for (i = 1; i <= comp.numLayers; i++) {
-            var L = comp.layer(i);
-            if (!(L instanceof AVLayer) || !(L.source instanceof CompItem) || L.source.id !== srcId) continue;
-            all.push(L);
-            if (isRetimed(L)) retimed.push(L);
-        }
-        if (all.length === 1) return all;
-        return retimed.length === 1 ? retimed : [];
+        return all.length === 1 ? all : [];
     }
 
+    // Selected layers that were enabled with this panel
     function needPrecomps() {
-        var layers = selectedPrecomps(activeComp());
-        if (!layers.length) say("Select one or more precomp layers.");
-        return layers;
+        var sel = selectedPrecomps(activeComp()), out = [];
+        for (var i = 0; i < sel.length; i++) if (isRetimed(sel[i])) out.push(sel[i]);
+        if (!out.length) say(sel.length ? NOT_ENABLED : "Select one or more precomp layers.");
+        return out;
     }
 
     // ---------------- UI ----------------
@@ -876,7 +843,7 @@
         bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\nNew precomp markers are added at the same time as in the precomp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
         var bAll = w.add("button", undefined, "Update All in Project");
         bAll.helpTip = "Re-syncs every retimed layer in every comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
-        var cbAuto = w.add("checkbox", undefined, "Auto-sync when markers change");
+        var cbAuto = w.add("checkbox", undefined, "Auto-sync when pointer is over panel");
         cbAuto.value = getSetting("autoSync", "1") === "1";
         cbAuto.onClick = function () { saveSetting("autoSync", cbAuto.value ? "1" : "0"); };
 
@@ -906,29 +873,23 @@
         var listSrc = null, listSig = null, listComp = null, listItem = null;
 
         function listSource() {
-            var comp = activeComp(), layers = selectedPrecomps(comp), i;
+            var comp = activeComp(), i;
             if (!comp) return null;
-            // Selected precomps without markers (effects, backgrounds...) do not change the list
-            for (i = 0; i < layers.length; i++) if (layers[i].source.markerProperty.numKeys > 0) return layers[i].source;
-            if (comp.markerProperty.numKeys > 0 && comp.usedIn.length > 0) return comp;
-            if (listSrc !== null && listComp === comp.id) {
-                try { if (listItem.markerProperty.numKeys > 0) return listItem; } catch (gone) {} // deleted
-                return null;
+            var own = retimedLayers(comp);
+            for (i = 0; i < own.length; i++) if (own[i].selected) return own[i].source;
+            if (listItem && listComp === comp.id) {
+                try { for (i = 0; i < own.length; i++) if (own[i].source.id === listItem.id) return listItem; } catch (gone) {}
             }
-            // New comp: show its retimed precomp, if there is just one
-            var own = retimedLayers(comp), src = null;
-            for (i = 0; i < own.length; i++) {
-                if (own[i].source.markerProperty.numKeys === 0) continue;
-                if (src && src.id !== own[i].source.id) return null;
-                src = own[i].source;
+            if (own.length) {
+                for (i = 1; i < own.length; i++) if (own[i].source.id !== own[0].source.id) return null;
+                return own[0].source;
             }
-            return src;
+            return layersUsing(comp).length ? comp : null; // inside a precomp used by an enabled layer
         }
 
         function fillList(force) {
             var src = listSource(), now = activeComp();
             if (src && now) listComp = now.id;
-            if (!src && listSrc !== null && !force) return;
             var segs = src ? getSegments(src).list : [];
             var sig = src ? src.id + "|" + sourceSig(segs) : "none";
             if (sig === listSig && !force) return;
@@ -938,7 +899,7 @@
             busy = true;
             try {
                 list.removeAll();
-                if (!src) list.add("item", "(select a precomp layer)");
+                if (!src) list.add("item", "(select a layer with retiming enabled)");
                 for (var i = 0; i < segs.length; i++) {
                     var it = list.add("item", segs[i].name);
                     it.segName = segs[i].name;
@@ -957,7 +918,7 @@
             busy = true;
             try { list.selection = null; } finally { busy = false; }
             wake();
-            if (!name) { status("Select a precomp layer that has markers inside"); return; }
+            if (!name) { say(NOT_ENABLED); return; }
             var comp = activeComp(), layers = targetLayers(listSrc);
             log("click \"" + name + "\" in \"" + (comp ? comp.name : "-") + "\" at " + (comp ? comp.time.toFixed(3) : "-") + ": " + layers.length + " layer(s)");
             if (!layers.length) {
@@ -983,7 +944,7 @@
             unlocked(layer, function () { addLayerMarker(layer, name, replace, reverse); });
         }
 
-        bAdd.onClick = function () { 
+        bAdd.onClick = function () {
             wake();
             report = "";
             run("Add Marker", addSourceMarker);
@@ -994,14 +955,19 @@
         function updateLayers(layers, reset, useRadio) {
             run("Update Retiming", function () {
                 for (var i = 0; i < layers.length; i++) {
-                    if (useRadio) {
-                        if (rbBake.value !== isBaked(layers[i]) || !isRetimed(layers[i])) {
-                            setMode(layers[i], rbBake.value ? "bake" : "live");
-                        }
-                    }
-                    syncLayer(layers[i], { force: true, reset: reset, fill: true }, noTouch);
+                    var on = isRetimed(layers[i]);
+                    if (useRadio && !on && !mayTakeOver(layers[i])) continue;
+                    if (useRadio && (!on || rbBake.value !== isBaked(layers[i]))) setMode(layers[i], rbBake.value ? "bake" : "live");
+                    syncLayer(layers[i], { force: true, reset: reset, fill: true, enable: useRadio }, noTouch);
                 }
             });
+        }
+        function mayTakeOver(layer) {
+            if (!layer.timeRemapEnabled) return true;
+            var x = layer.property("ADBE Time Remapping").expression;
+            if (x.indexOf("// " + TAG) === 0) return true;
+            if (x === "" && (!rbBake.value || layer.property("ADBE Time Remapping").numKeys <= 2)) return true;
+            return confirm("\"" + layer.name + "\" already has its own Time Remap animation. Replace it?");
         }
         function setMode(layer, mode) { unlocked(layer, function () { setModeTag(layer, mode); }); }
 
@@ -1062,8 +1028,6 @@
             stat.helpTip = r.msg;
             if (manual && r.status !== "updated") say(r.msg);
             if (r.status !== "updated") return;
-            stopTimer();
-            resumeTimer = null;
             // Restart from the new copy without restarting After Effects.
             if (w instanceof Panel) clearPanel(w); else w.close();
             if (!runCached(thisObj)) buildUI(thisObj);
@@ -1078,67 +1042,34 @@
             doUpdate(true);
         };
 
-        // ---- background timer ----
-        stopTimer();
-        if (G.MarkerRetimeTask) { try { app.cancelTask(G.MarkerRetimeTask); } catch (old1) {} }
-        G.MarkerRetimeTask = 0;
-        var ticks = 0, updateAsked = false, inTick = false, lastTick = 0;
-        G.MarkerRetimeTick2 = function () {
-            if (inTick) return;
-            inTick = true;
+        // ---- picking up marker edits: only when this panel is used ----
+        var updateAsked = false, lastWake = 0;
+        var myId = (typeof G.MarkerRetimeId === "number" ? G.MarkerRetimeId : 0) + 1;
+        G.MarkerRetimeId = myId; // silences an older copy still attached to this panel
+
+        function wake() {
+            if (G.MarkerRetimeId !== myId) return;
+            var now = (new Date()).getTime();
+            if (now - lastWake < 700 || !activeComp()) return;
+            lastWake = now;
             try {
-                lastTick = (new Date()).getTime();
-                ticks++;
-                if (ticks % 300 === 0) log("timer alive");
-                if (ticks === 1) log("timer running, auto-sync=" + cbAuto.value);
-                // Stay out of the way during startup and on the Home screen
-                if (!activeComp() && !prevComp) return;
-                if (!updateAsked && cbUpd.value && updateUrl()) {
-                    updateAsked = true;
-                    var last = parseFloat(getSetting("lastCheck", "0"));
-                    if ((new Date()).getTime() - last > 86400000) { doUpdate(false); return; }
-                }
                 report = "";
                 if (cbAuto.value) autoSync();
-                fillList(); // follows the selection
+                fillList();
                 if (report) status(report);
+                if (!updateAsked && cbUpd.value && updateUrl()) {
+                    updateAsked = true;
+                    if (now - parseFloat(getSetting("lastCheck", "0")) > 86400000) doUpdate(false);
+                }
             } catch (e) {
-                log("ERROR in timer: " + errText(e));
-                try { stat.text = "Auto-sync: " + errText(e); } catch (e2) {}
-            } finally { inTick = false; }
-        };
-        var myTick = G.MarkerRetimeTick2;
-        function startTimer() {
-            stopTimer();
-            G.MarkerRetimeTick2 = myTick;
-            lastTick = (new Date()).getTime();
-            G.MarkerRetimeTask2 = app.scheduleTask("if ($.global.MarkerRetimeTick2) $.global.MarkerRetimeTick2();", 1000, true);
-        }
-        // If the timer ever dies (panel hidden, project closed), using the panel revives it.
-        // After Effects drops the timer when a project is opened.
-        var myId = (G.MarkerRetimeId ? G.MarkerRetimeId : 0) + 1;
-        G.MarkerRetimeId = myId;
-        var lastWake = 0;
-        function wake() {
-            if (G.MarkerRetimeId !== myId || inTick) return;
-            var now = (new Date()).getTime();
-            if (now - lastWake < 400) return;
-            lastWake = now;
-            if (now - lastTick > 3000) {
-                log("timer was stopped; restarted");
-                startTimer();
-                myTick(); // sync right away
-            } else {
-                try { fillList(); } catch (e) { log("ERROR in list: " + errText(e)); }
+                log("ERROR in sync: " + errText(e));
+                try { status("Sync error: " + errText(e)); } catch (e2) {}
             }
         }
         log("---- panel opened, v" + VERSION + ", After Effects " + app.version);
-        startTimer();
-        resumeTimer = startTimer;
         w.onActivate = wake;
         try { w.addEventListener("mouseover", wake); } catch (noEvents) {}
         bRefresh.onClick = function () { wake(); fillList(true); };
-        if (w instanceof Window) w.onClose = function () { stopTimer(); };
 
         w.onResizing = w.onResize = function () { this.layout.resize(); };
         fillList();
