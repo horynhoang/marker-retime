@@ -23,7 +23,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "3.0.0";
+    var VERSION = "3.1.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -31,7 +31,7 @@
     var SECTION = "MarkerRetime";
     var END_MARK = "// END_OF_MARKER_RETIME";
     var G = $.global;
-    var NOT_ENABLED = "This layer does not use Marker Retime yet.\nSelect it and press \"Enable / Update Retiming\" first.";
+    var NOT_ENABLED = "This layer does not use Marker Retime yet.\nSelect it and press \"Enable / Update\" first.";
 
     // ---------------- updater ----------------
 
@@ -819,54 +819,103 @@
 
     // ---------------- UI ----------------
 
+    // Colours, 60-30-10: background / buttons / the one main action. All muted.
+    var C = {
+        base: [0.122, 0.125, 0.133], surface: [0.184, 0.192, 0.208], hover: [0.227, 0.235, 0.255],
+        accent: [0.255, 0.388, 0.439], accentHover: [0.302, 0.447, 0.502],
+        text: [0.761, 0.773, 0.792], onAccent: [0.898, 0.918, 0.925], dim: [0.561, 0.580, 0.608]
+    };
+
+    // Flat button. kind: "accent" | "surface" | "quiet" (text only until hovered)
+    function skin(b, kind, height) {
+        b.preferredSize = [60, height];
+        b.onDraw = function (state) {
+            try {
+                var g = this.graphics, W = this.size[0], H = this.size[1];
+                var over = !!state && state.mouseOver && !state.leftButtonPressed;
+                var fill = C.surface, ink = C.text;
+                if (kind === "accent") { fill = over ? C.accentHover : C.accent; ink = C.onAccent; }
+                else if (kind === "quiet") { fill = over ? C.surface : C.base; ink = over ? C.text : C.dim; }
+                else if (over) fill = C.hover;
+                g.newPath();
+                g.rectPath(0, 0, W, H);
+                g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, fill));
+                var m = g.measureString(this.text, g.font);
+                g.drawString(this.text, g.newPen(g.PenType.SOLID_COLOR, ink, 1), Math.round((W - m[0]) / 2), Math.round((H - m[1]) / 2), g.font);
+            } catch (e) {
+                log("ERROR drawing " + this.text + ": " + errText(e));
+                this.onDraw = null; // fall back to the standard button
+            }
+        };
+        return b;
+    }
+    function tint(el, color) {
+        try { el.graphics.foregroundColor = el.graphics.newPen(el.graphics.PenType.SOLID_COLOR, color, 1); } catch (e) {}
+        return el;
+    }
+
     function buildUI(thisObj) {
         var w = (thisObj instanceof Panel) ? thisObj
             : new Window("palette", "Marker Retime v" + VERSION, undefined, { resizeable: true });
         w.orientation = "column";
         w.alignChildren = ["fill", "top"];
         w.spacing = 6;
-        w.margins = 8;
+        w.margins = 10;
+        try { w.graphics.backgroundColor = w.graphics.newBrush(w.graphics.BrushType.SOLID_COLOR, C.base); } catch (noTint) {}
 
-        var modeP = w.add("panel", undefined, "Mode");
-        modeP.orientation = "column";
-        modeP.alignChildren = ["left", "top"];
-        var rbLive = modeP.add("radiobutton", undefined, "Live expression");
-        var rbBake = modeP.add("radiobutton", undefined, "Bake keyframes (fastest)");
+        function row(gap) {
+            var g = w.add("group");
+            g.orientation = "row";
+            g.alignChildren = ["fill", "center"];
+            g.margins = 0;
+            g.spacing = gap;
+            return g;
+        }
+
+        // ---- segments ----
+        var top = row(6);
+        var bExtract = skin(top.add("button", undefined, "Extract All"), "surface", 24);
+        bExtract.helpTip = "Copies every precomp marker onto the layer at its original timing.\n[+SHIFT] Replace existing layer markers.";
+        var bRefresh = skin(top.add("button", undefined, "Refresh"), "surface", 24);
+
+        var list = w.add("listbox", undefined, [], { multiselect: false });
+        list.alignment = ["fill", "fill"];
+        list.preferredSize.height = 150;
+        list.minimumSize.height = 80;
+        list.helpTip = "Click a segment to add it at the current time.\n[+SHIFT] Replace existing  [+ALT] Reverse";
+        tint(w.add("statictext", undefined, "Shift: replace     Alt: reverse"), C.dim);
+
+        // ---- layer ----
+        var bEnable = skin(w.add("button", undefined, "Enable / Update"), "accent", 28);
+        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\nNew precomp markers are added at the same time as in the precomp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
+        var act = row(6);
+        var bAdd = skin(act.add("button", undefined, "Add Marker"), "surface", 24);
+        bAdd.helpTip = "Adds a named marker inside the selected precomp at the frame currently shown.\nNo precomp selected: adds a comp marker.";
+        var bRemove = skin(act.add("button", undefined, "Remove"), "surface", 24);
+        bRemove.helpTip = "Removes retiming from the selected layers.";
+
+        // ---- options ----
+        var modes = row(12);
+        modes.alignChildren = ["left", "center"];
+        var rbLive = tint(modes.add("radiobutton", undefined, "Live"), C.text);
+        rbLive.helpTip = "Expression on Time Remap: follows marker edits at once.";
+        var rbBake = tint(modes.add("radiobutton", undefined, "Bake"), C.text);
+        rbBake.helpTip = "Real keyframes: fastest to render.";
         if (getSetting("mode", "bake") === "live") rbLive.value = true; else rbBake.value = true;
         rbLive.onClick = function () { saveSetting("mode", "live"); };
         rbBake.onClick = function () { saveSetting("mode", "bake"); };
-
-        var bAdd = w.add("button", undefined, "Add Marker");
-        bAdd.helpTip = "Adds a named marker inside the selected precomp at the frame currently shown.\nNo precomp selected: adds a comp marker.";
-
-        var bEnable = w.add("button", undefined, "Enable / Update Retiming");
-        bEnable.helpTip = "Applies retiming to the selected precomp layers.\nNothing selected: updates every retimed layer that uses, or is in, the active comp.\nNew precomp markers are added at the same time as in the precomp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
-        var bAll = w.add("button", undefined, "Update All in Project");
-        bAll.helpTip = "Re-syncs every retimed layer in every comp.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
-        var cbAuto = w.add("checkbox", undefined, "Auto-sync when pointer is over panel");
+        var cbAuto = tint(modes.add("checkbox", undefined, "Auto-sync"), C.text);
+        cbAuto.helpTip = "Picks up precomp marker edits when the pointer enters this panel.";
         cbAuto.value = getSetting("autoSync", "1") === "1";
         cbAuto.onClick = function () { saveSetting("autoSync", cbAuto.value ? "1" : "0"); };
 
-        var bRemove = w.add("button", undefined, "Remove Retiming");
-
-        var lbl = w.add("statictext", undefined, "EXTRACT");
-        lbl.alignment = ["center", "top"];
-
-        var g = w.add("group");
-        g.alignChildren = ["fill", "center"];
-        var bExtract = g.add("button", undefined, "Extract All Markers");
-        bExtract.helpTip = "Copies every precomp marker onto the layer at its original timing.\n[+SHIFT] Replace existing layer markers.";
-        var bRefresh = g.add("button", undefined, "Refresh");
-        bRefresh.preferredSize.width = 60;
-
-        var list = w.add("listbox", undefined, [], { multiselect: false });
-        list.preferredSize.height = 180;
-        list.helpTip = "Click a segment to add it at the current time.\n[+SHIFT] Replace existing  [+ALT] Reverse";
-
-        var tip = w.add("statictext", undefined,
-            "Click: add at current time\n[+SHIFT] Replace existing\n[+ALT] Set marker to reverse",
-            { multiline: true });
-        tip.preferredSize.height = 48;
+        // ---- project and version ----
+        var foot = row(6);
+        var bAll = skin(foot.add("button", undefined, "Update All"), "quiet", 22);
+        bAll.helpTip = "Re-syncs every retimed layer in every comp of the project.\n[+SHIFT] Also reset all marker lengths to 100% speed.";
+        var bUpd = skin(foot.add("button", undefined, "Check Version"), "quiet", 22);
+        bUpd.helpTip = "Looks for a new version of this panel and installs it.\nAlso checked once a day while this panel is used.";
+        var stat = tint(w.add("statictext", undefined, "v" + VERSION, { truncate: "end" }), C.dim);
 
         // The list shows the selected precomp's markers. With nothing selected it shows the
         // active comp's own markers, or simply keeps what it had.
@@ -899,7 +948,7 @@
             busy = true;
             try {
                 list.removeAll();
-                if (!src) list.add("item", "(select a layer with retiming enabled)");
+                if (!src) list.add("item", "Select a precomp layer, then Enable");
                 for (var i = 0; i < segs.length; i++) {
                     var it = list.add("item", segs[i].name);
                     it.segName = segs[i].name;
@@ -978,6 +1027,7 @@
             if (!picked && comp) layers = layersUsing(comp).concat(retimedLayers(comp));
             if (!layers.length) { say("Select one or more precomp layers."); return; }
             updateLayers(layers, reset, picked);
+            fillList(true);
         };
 
         bAll.onClick = function () {
@@ -996,6 +1046,7 @@
             run("Remove Retiming", function () {
                 for (var i = 0; i < layers.length; i++) removeRetiming(layers[i]);
             });
+            fillList(true);
         };
 
         bExtract.onClick = function () {
@@ -1011,15 +1062,6 @@
         bRefresh.onClick = fillList;
 
         // ---- updates ----
-        var uRow = w.add("group");
-        uRow.alignChildren = ["left", "center"];
-        var bUpd = uRow.add("button", undefined, "Check for Update");
-        var cbUpd = uRow.add("checkbox", undefined, "Auto");
-        cbUpd.helpTip = "Check once a day when the panel opens, and install new versions.";
-        cbUpd.value = getSetting("autoUpdate", "1") === "1";
-        cbUpd.onClick = function () { saveSetting("autoUpdate", cbUpd.value ? "1" : "0"); };
-        var stat = w.add("statictext", undefined, "v" + VERSION, { truncate: "end" });
-
         function doUpdate(manual) {
             var r = checkUpdate();
             log("update check: " + r.status + ", " + r.msg);
@@ -1057,7 +1099,7 @@
                 if (cbAuto.value) autoSync();
                 fillList();
                 if (report) status(report);
-                if (!updateAsked && cbUpd.value && updateUrl()) {
+                if (!updateAsked && getSetting("autoUpdate", "1") === "1" && updateUrl()) {
                     updateAsked = true;
                     if (now - parseFloat(getSetting("lastCheck", "0")) > 86400000) doUpdate(false);
                 }
