@@ -20,7 +20,7 @@
 
 (function MarkerRetime(thisObj) {
 
-    var VERSION = "2.6.0";
+    var VERSION = "2.7.0";
     var UPDATE_URL = "https://raw.githubusercontent.com/horynhoang/marker-retime/main/Marker_Retime.jsx";
 
     var TAG = "MarkerRetime";
@@ -826,16 +826,22 @@
         finally { app.endUndoGroup(); }
     }
 
-    // Layers to act on: the selected precomps, else the only layer in this comp
-    // that uses the precomp shown in the list.
+    // Layers in the active comp that play the precomp shown in the list: the selected ones,
+    // else the only one there is. Other selected layers are never touched.
     function targetLayers(srcId) {
-        var comp = activeComp(), layers = selectedPrecomps(comp), out = [];
-        if (layers.length || !comp || srcId === null) return layers;
-        for (var i = 1; i <= comp.numLayers; i++) {
+        var comp = activeComp(), picked = [], all = [], retimed = [];
+        if (!comp || srcId === null) return [];
+        var sel = selectedPrecomps(comp), i;
+        for (i = 0; i < sel.length; i++) if (sel[i].source.id === srcId) picked.push(sel[i]);
+        if (picked.length) return picked;
+        for (i = 1; i <= comp.numLayers; i++) {
             var L = comp.layer(i);
-            if ((L instanceof AVLayer) && (L.source instanceof CompItem) && L.source.id === srcId) out.push(L);
+            if (!(L instanceof AVLayer) || !(L.source instanceof CompItem) || L.source.id !== srcId) continue;
+            all.push(L);
+            if (isRetimed(L)) retimed.push(L);
         }
-        return out.length === 1 ? out : [];
+        if (all.length === 1) return all;
+        return retimed.length === 1 ? retimed : [];
     }
 
     function needPrecomps() {
@@ -897,33 +903,42 @@
 
         // The list shows the selected precomp's markers. With nothing selected it shows the
         // active comp's own markers, or simply keeps what it had.
-        var listSrc = null, listSig = null;
+        var listSrc = null, listSig = null, listComp = null, listItem = null;
 
         function listSource() {
-            var comp = activeComp(), layers = selectedPrecomps(comp);
-            if (layers.length) return layers[0].source;
-            if (comp && comp.markerProperty.numKeys > 0 && comp.usedIn.length > 0) return comp;
-            if (comp && listSrc === null) { // just opened: use the comp's only retimed precomp
-                var own = retimedLayers(comp);
-                for (var i = 1; i < own.length; i++) if (own[i].source.id !== own[0].source.id) return null;
-                if (own.length) return own[0].source;
+            var comp = activeComp(), layers = selectedPrecomps(comp), i;
+            if (!comp) return null;
+            // Selected precomps without markers (effects, backgrounds...) do not change the list
+            for (i = 0; i < layers.length; i++) if (layers[i].source.markerProperty.numKeys > 0) return layers[i].source;
+            if (comp.markerProperty.numKeys > 0 && comp.usedIn.length > 0) return comp;
+            if (listSrc !== null && listComp === comp.id) {
+                try { if (listItem.markerProperty.numKeys > 0) return listItem; } catch (gone) {} // deleted
+                return null;
             }
-            return null;
+            // New comp: show its retimed precomp, if there is just one
+            var own = retimedLayers(comp), src = null;
+            for (i = 0; i < own.length; i++) {
+                if (own[i].source.markerProperty.numKeys === 0) continue;
+                if (src && src.id !== own[i].source.id) return null;
+                src = own[i].source;
+            }
+            return src;
         }
 
         function fillList(force) {
-            var src = listSource();
+            var src = listSource(), now = activeComp();
+            if (src && now) listComp = now.id;
             if (!src && listSrc !== null && !force) return;
             var segs = src ? getSegments(src).list : [];
             var sig = src ? src.id + "|" + sourceSig(segs) : "none";
             if (sig === listSig && !force) return;
             listSig = sig;
             listSrc = src ? src.id : null;
+            listItem = src;
             busy = true;
             try {
                 list.removeAll();
                 if (!src) list.add("item", "(select a precomp layer)");
-                else if (!segs.length) list.add("item", "(no markers inside this precomp)");
                 for (var i = 0; i < segs.length; i++) {
                     var it = list.add("item", segs[i].name);
                     it.segName = segs[i].name;
@@ -935,19 +950,20 @@
 
         var busy = false;
         list.onChange = function () {
-            wake();
             if (busy || !list.selection) return;
             var name = list.selection.segName;
             var ks = ScriptUI.environment.keyboardState;
             var replace = ks.shiftKey, reverse = ks.altKey;
             busy = true;
             try { list.selection = null; } finally { busy = false; }
+            wake();
             if (!name) { status("Select a precomp layer that has markers inside"); return; }
             var comp = activeComp(), layers = targetLayers(listSrc);
+            log("click \"" + name + "\" in \"" + (comp ? comp.name : "-") + "\" at " + (comp ? comp.time.toFixed(3) : "-") + ": " + layers.length + " layer(s)");
             if (!layers.length) {
                 say(comp && comp.id === listSrc
                     ? "You are inside the precomp. Open the outer comp, then click a segment to add it to the layer."
-                    : "Select the precomp layer in the outer comp first.");
+                    : "Select the layer to add \"" + name + "\" to, then click again.");
                 return;
             }
             var done = 0;
@@ -957,8 +973,12 @@
                     done++;
                 }
             });
-            if (done) status("Added \"" + name + "\" to " + done + " layer(s)");
+            if (done) status("Added \"" + name + "\" to " + (done === 1 ? layers[0].name : done + " layers"));
+            seenAfterClick(layers);
         };
+        function seenAfterClick(layers) {
+            try { for (var i = 0; i < layers.length; i++) log("  \"" + layers[i].name + "\" now has " + layers[i].property("ADBE Marker").numKeys + " markers"); } catch (e) {}
+        }
         function addMarkerTo(layer, name, replace, reverse) {
             unlocked(layer, function () { addLayerMarker(layer, name, replace, reverse); });
         }
@@ -1069,6 +1089,7 @@
             try {
                 lastTick = (new Date()).getTime();
                 ticks++;
+                if (ticks % 300 === 0) log("timer alive");
                 if (ticks === 1) log("timer running, auto-sync=" + cbAuto.value);
                 // Stay out of the way during startup and on the Home screen
                 if (!activeComp() && !prevComp) return;
@@ -1097,7 +1118,20 @@
         // After Effects drops the timer when a project is opened.
         var myId = (G.MarkerRetimeId ? G.MarkerRetimeId : 0) + 1;
         G.MarkerRetimeId = myId;
-        function wake() { if (G.MarkerRetimeId !== myId) return; if (lastTick && (new Date()).getTime() - lastTick > 5000) log("timer was stopped; restarted"); if ((new Date()).getTime() - lastTick > 5000) { inTick = false; startTimer(); } }
+        var lastWake = 0;
+        function wake() {
+            if (G.MarkerRetimeId !== myId || inTick) return;
+            var now = (new Date()).getTime();
+            if (now - lastWake < 400) return;
+            lastWake = now;
+            if (now - lastTick > 3000) {
+                log("timer was stopped; restarted");
+                startTimer();
+                myTick(); // sync right away
+            } else {
+                try { fillList(); } catch (e) { log("ERROR in list: " + errText(e)); }
+            }
+        }
         log("---- panel opened, v" + VERSION + ", After Effects " + app.version);
         startTimer();
         resumeTimer = startTimer;
